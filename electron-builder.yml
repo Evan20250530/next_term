@@ -1,0 +1,48 @@
+appId: com.nextterm.app
+productName: NextTerm
+copyright: Copyright © 2026 NextTerm
+
+npmRebuild: false
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - dist/**/*
+  - build/icon.png
+  - package.json
+  - "!node_modules/cpu-features/**/*"
+  - "!node_modules/ssh2/lib/protocol/crypto/build/**/*"
+  - "!**/*.node"
+
+asar: true
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: build/icon.ico
+
+nsis:
+  artifactName: "${productName}-${version}-${arch}-Setup.${ext}"
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: NextTerm
+  deleteAppDataOnUninstall: false
+
+portable:
+  artifactName: "${productName}-${version}-${arch}-Portable.${ext}"
+
+linux:
+  target:
+    - AppImage
+    - dir
+  category: Development
+  icon: build/icon.png

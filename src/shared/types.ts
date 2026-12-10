@@ -1,0 +1,272 @@
+export type AuthType = 'password' | 'privateKey';
+
+export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected' | 'error';
+
+export interface JumpHostConfig {
+  id: string;
+  sessionId?: string;
+  label?: string;
+  host: string;
+  port: number;
+  username: string;
+  authType: AuthType;
+  saveSecret: boolean;
+  privateKeyPath?: string;
+  hasSavedSecret: boolean;
+}
+
+export interface JumpHostInput {
+  id?: string;
+  sessionId?: string;
+  label?: string;
+  host: string;
+  port: number;
+  username: string;
+  authType: AuthType;
+  saveSecret: boolean;
+  privateKeyPath?: string;
+  password?: string;
+  passphrase?: string;
+  clearSecret?: boolean;
+}
+
+export interface SessionConfig {
+  id: string;
+  name: string;
+  group: string;
+  host: string;
+  port: number;
+  username: string;
+  authType: AuthType;
+  saveSecret: boolean;
+  privateKeyPath?: string;
+  hasSavedSecret: boolean;
+  keepaliveInterval: number;
+  monitorEnabled: boolean;
+  defaultRemoteDir?: string;
+  jumpHosts: JumpHostConfig[];
+  color?: string;
+  createdAt: number;
+  updatedAt: number;
+  lastConnectedAt?: number;
+}
+
+export interface SessionInput {
+  id?: string;
+  name: string;
+  group: string;
+  host: string;
+  port: number;
+  username: string;
+  authType: AuthType;
+  saveSecret: boolean;
+  privateKeyPath?: string;
+  password?: string;
+  passphrase?: string;
+  clearSecret?: boolean;
+  keepaliveInterval?: number;
+  monitorEnabled?: boolean;
+  defaultRemoteDir?: string;
+  jumpHosts?: JumpHostInput[];
+  color?: string;
+}
+
+export interface HostKeyMismatchInfo {
+  hostKeyId: string;
+  expectedFingerprint: string;
+  actualFingerprint: string;
+  hopLabel?: string;
+}
+
+export interface AuthPromptTarget {
+  /** -1 for final target host; 0..N-1 for jump host index */
+  hopIndex: number;
+  isJumpHost: boolean;
+  label: string;
+  host: string;
+  port: number;
+  username: string;
+  authType: AuthType;
+}
+
+export interface ConnectRequest {
+  tabId: string;
+  sessionId?: string;
+  host: string;
+  port: number;
+  username: string;
+  authType: AuthType;
+  password?: string;
+  privateKeyPath?: string;
+  passphrase?: string;
+  jumpHosts?: JumpHostInput[];
+  cols: number;
+  rows: number;
+  keepaliveInterval?: number;
+  acceptChangedHostKey?: boolean;
+  acceptChangedHostKeyHosts?: string[];
+}
+
+export interface ConnectResult {
+  ok: boolean;
+  error?: string;
+  code?: 'AUTH_REQUIRED' | 'HOST_KEY_MISMATCH' | 'CONNECTION_FAILED';
+  authTarget?: AuthPromptTarget;
+  hostKeyMismatch?: HostKeyMismatchInfo;
+}
+
+export interface SshDataEvent {
+  tabId: string;
+  data: string;
+}
+
+export interface SshStatusEvent {
+  tabId: string;
+  status: ConnectionStatus;
+  message?: string;
+  hostKeyMismatch?: HostKeyMismatchInfo;
+}
+
+export interface SftpEntry {
+  name: string;
+  path: string;
+  type: 'file' | 'directory' | 'symlink' | 'other';
+  size: number;
+  modifyTime: number;
+  mode: number;
+  permissions: string;
+}
+
+export interface SftpListResult {
+  ok: boolean;
+  cwd: string;
+  entries: SftpEntry[];
+  error?: string;
+}
+
+export interface SftpActionResult {
+  ok: boolean;
+  error?: string;
+}
+
+export type TransferDirection = 'upload' | 'download';
+export type TransferStatus = 'queued' | 'transferring' | 'completed' | 'failed' | 'cancelled';
+
+export interface TransferItem {
+  id: string;
+  tabId: string;
+  direction: TransferDirection;
+  fileName: string;
+  localPath: string;
+  remotePath: string;
+  transferredBytes: number;
+  totalBytes: number;
+  speedBps: number;
+  status: TransferStatus;
+  error?: string;
+  startedAt: number;
+  finishedAt?: number;
+}
+
+export interface DiskMountMetrics {
+  filesystem: string;
+  mount: string;
+  totalBytes: number;
+  usedBytes: number;
+  availBytes: number;
+  usedPercent: number;
+}
+
+export interface NetInterfaceMetrics {
+  name: string;
+  rxBytesPerSec: number;
+  txBytesPerSec: number;
+  rxTotalBytes: number;
+  txTotalBytes: number;
+}
+
+export interface ServerMetrics {
+  tabId: string;
+  timestamp: number;
+  supported: boolean;
+  error?: string;
+  hostname?: string;
+  osInfo?: string;
+  cpuCores?: number;
+  cpuPercent: number;
+  loadAvg: [number, number, number];
+  uptimeSeconds: number;
+  memTotalBytes: number;
+  memUsedBytes: number;
+  memAvailableBytes: number;
+  memUsedPercent: number;
+  swapTotalBytes: number;
+  swapUsedBytes: number;
+  swapUsedPercent: number;
+  disks: DiskMountMetrics[];
+  rootDisk?: DiskMountMetrics;
+  netRxBytesPerSec: number;
+  netTxBytesPerSec: number;
+  netInterfaces: NetInterfaceMetrics[];
+}
+
+export interface AppSettings {
+  terminalFontSize: number;
+  monitorIntervalMs: number;
+  monitorExpanded: boolean;
+  showHiddenFiles: boolean;
+  rightClickPaste: boolean;
+  copyOnSelect: boolean;
+  followTerminalDir: boolean;
+  uiScale: number;
+}
+
+export interface NextTermAPI {
+  // Sessions
+  listSessions: () => Promise<SessionConfig[]>;
+  saveSession: (input: SessionInput) => Promise<SessionConfig>;
+  deleteSession: (id: string) => Promise<boolean>;
+  duplicateSession: (id: string) => Promise<SessionConfig | null>;
+  exportSessions: () => Promise<{ ok: boolean; cancelled?: boolean; filePath?: string; error?: string }>;
+  importSessions: () => Promise<{ ok: boolean; cancelled?: boolean; imported?: number; error?: string }>;
+
+  // Settings
+  getSettings: () => Promise<AppSettings>;
+  updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>;
+
+  // SSH
+  sshConnect: (req: ConnectRequest) => Promise<ConnectResult>;
+  sshWrite: (tabId: string, data: string) => void;
+  sshResize: (tabId: string, cols: number, rows: number) => void;
+  sshDisconnect: (tabId: string) => Promise<void>;
+  onSshData: (cb: (event: SshDataEvent) => void) => () => void;
+  onSshStatus: (cb: (event: SshStatusEvent) => void) => () => void;
+
+  // SFTP
+  sftpHome: (tabId: string) => Promise<{ ok: boolean; path?: string; error?: string }>;
+  sftpList: (tabId: string, remotePath: string) => Promise<SftpListResult>;
+  sftpMkdir: (tabId: string, remotePath: string) => Promise<SftpActionResult>;
+  sftpCreateFile: (tabId: string, remotePath: string) => Promise<SftpActionResult>;
+  sftpRename: (tabId: string, oldPath: string, newPath: string) => Promise<SftpActionResult>;
+  sftpDelete: (tabId: string, remotePath: string, isDirectory: boolean) => Promise<SftpActionResult>;
+  sftpUploadFiles: (tabId: string, remoteDir: string, localPaths: string[]) => Promise<{ ok: boolean; started: number; error?: string }>;
+  sftpDownloadFile: (tabId: string, remotePath: string, suggestedName: string, isDirectory?: boolean) => Promise<{ ok: boolean; cancelled?: boolean; error?: string }>;
+  sftpDownloadBatch: (tabId: string, items: Array<{ remotePath: string; name: string; isDirectory: boolean }>) => Promise<{ ok: boolean; cancelled?: boolean; started?: number; error?: string }>;
+  sftpCancelTransfer: (transferId: string) => Promise<boolean>;
+  onTransferUpdate: (cb: (item: TransferItem) => void) => () => void;
+
+  // Monitor
+  monitorStart: (tabId: string, intervalMs: number) => Promise<void>;
+  monitorStop: (tabId: string) => Promise<void>;
+  onMonitorUpdate: (cb: (metrics: ServerMetrics) => void) => () => void;
+
+  // Native Dialogs & File Utilities
+  pickPrivateKeyFile: () => Promise<string | null>;
+  pickUploadFiles: () => Promise<string[]>;
+  pickUploadFolder: () => Promise<string | null>;
+  getPathForFile: (file: File) => string;
+  showItemInFolder: (localPath: string) => Promise<void>;
+  setZoomFactor: (factor: number) => void;
+  openExternal: (url: string) => Promise<void>;
+  getAppVersion: () => Promise<string>;
+}
