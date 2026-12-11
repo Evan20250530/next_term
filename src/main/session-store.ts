@@ -6,8 +6,14 @@ import type {
   HostKeyMismatchInfo,
   JumpHostConfig,
   JumpHostInput,
+  KnownHostEntry,
+  ProxyConfig,
   SessionConfig,
   SessionInput,
+  SessionProxyMode,
+  SnippetInput,
+  SnippetItem,
+  WindowBounds,
 } from '../shared/types';
 import { CryptoStore, SafeStorageLike } from './crypto-store';
 
@@ -16,29 +22,126 @@ interface StoredJumpHost extends Omit<JumpHostConfig, 'hasSavedSecret'> {
   encryptedPassphrase?: string;
 }
 
-interface StoredSession extends Omit<SessionConfig, 'hasSavedSecret' | 'jumpHosts'> {
+interface StoredProxyConfig {
+  type: ProxyConfig['type'];
+  host: string;
+  port: number;
+  username?: string;
+  encryptedPassword?: string;
+}
+
+interface StoredSession extends Omit<SessionConfig, 'hasSavedSecret' | 'jumpHosts' | 'jumpHostsEnabled' | 'proxyMode' | 'proxy'> {
   encryptedPassword?: string;
   encryptedPassphrase?: string;
   jumpHosts?: StoredJumpHost[];
+  jumpHostsEnabled?: boolean;
+  proxyMode?: SessionProxyMode;
+  proxy?: StoredProxyConfig;
 }
+
+const DEFAULT_PROXY: ProxyConfig = {
+  type: 'none',
+  host: '127.0.0.1',
+  port: 7890,
+};
 
 const DEFAULT_SETTINGS: AppSettings = {
   terminalFontSize: 14,
+  terminalFontFamily: 'Cascadia Mono',
+  terminalLineHeight: 1.12,
+  terminalTheme: 'nextterm-dark',
+  cursorStyle: 'block',
+  cursorBlink: false,
+  scrollback: 10000,
   monitorIntervalMs: 2000,
   monitorExpanded: false,
   showHiddenFiles: false,
   rightClickPaste: false,
   copyOnSelect: true,
   followTerminalDir: true,
+  confirmBeforeClose: true,
+  autoReconnect: true,
+  compactSessionList: true,
+  globalProxy: { ...DEFAULT_PROXY },
   uiScale: 1,
+  sidebarWidth: 304,
 };
+
+function createStarterSnippets(): SnippetItem[] {
+  const now = Date.now();
+  const presets: Array<Omit<SnippetItem, 'id' | 'createdAt' | 'updatedAt'>> = [
+    {
+      name: '系统概览 (CPU/内存/磁盘)',
+      category: '系统监控',
+      command: 'uname -a && uptime && free -h && df -hT',
+      autoExecute: true,
+    },
+    {
+      name: '监听端口列表',
+      category: '网络排查',
+      command: 'ss -tulpn',
+      autoExecute: true,
+    },
+    {
+      name: '进程 CPU Top 15',
+      category: '系统监控',
+      command: 'ps aux --sort=-%cpu | head -n 16',
+      autoExecute: true,
+    },
+    {
+      name: '当前目录大文件排行',
+      category: '磁盘清理',
+      command: 'du -h --max-depth=1 2>/dev/null | sort -hr | head -n 12',
+      autoExecute: true,
+    },
+    {
+      name: 'Docker 运行中容器',
+      category: '容器运维',
+      command: 'docker ps --format "table {{.Names}}\\t{{.Status}}\\t{{.Ports}}"',
+      autoExecute: true,
+    },
+    {
+      name: '实时系统日志 (journalctl)',
+      category: '日志查看',
+      command: 'journalctl -f -n 50',
+      autoExecute: false,
+    },
+  ];
+  return presets.map((p) => ({
+    ...p,
+    id: crypto.randomUUID(),
+    createdAt: now,
+    updatedAt: now,
+  }));
+}
 
 function atomicWriteJson(filePath: string, data: unknown): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmpPath, filePath);
+  const serialized = JSON.stringify(data, null, 2);
+  fs.writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
+  try {
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    // On Windows, antivirus/indexers can briefly hold destination causing EPERM/EBUSY on atomic rename
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+      fs.copyFileSync(tmpPath, filePath);
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore temp cleanup failure
+      }
+      return;
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
 }
 
 function readJsonSafe<T>(filePath: string, fallback: T): T {
@@ -55,16 +158,22 @@ export class SessionStore {
   private readonly sessionsFile: string;
   private readonly settingsFile: string;
   private readonly knownHostsFile: string;
+  private readonly snippetsFile: string;
+  private readonly windowStateFile: string;
   private readonly cryptoStore: CryptoStore;
   private sessions: StoredSession[] = [];
   private settings: AppSettings = { ...DEFAULT_SETTINGS };
   private knownHosts: Record<string, string> = {};
+  private snippets: SnippetItem[] = [];
+  private windowBounds: WindowBounds | null = null;
 
   constructor(dataDir: string, safeStorage?: SafeStorageLike) {
     fs.mkdirSync(dataDir, { recursive: true });
     this.sessionsFile = path.join(dataDir, 'sessions.json');
     this.settingsFile = path.join(dataDir, 'settings.json');
     this.knownHostsFile = path.join(dataDir, 'known-hosts.json');
+    this.snippetsFile = path.join(dataDir, 'snippets.json');
+    this.windowStateFile = path.join(dataDir, 'window-state.json');
     this.cryptoStore = new CryptoStore(dataDir, safeStorage);
     this.load();
   }
@@ -74,10 +183,34 @@ export class SessionStore {
     this.sessions = Array.isArray(loadedSessions) ? loadedSessions : [];
 
     const loadedSettings = readJsonSafe<Partial<AppSettings>>(this.settingsFile, {});
-    this.settings = { ...DEFAULT_SETTINGS, ...loadedSettings };
+    this.settings = {
+      ...DEFAULT_SETTINGS,
+      ...loadedSettings,
+      globalProxy: {
+        ...DEFAULT_PROXY,
+        ...(loadedSettings.globalProxy ?? {}),
+      },
+    };
 
     const loadedHosts = readJsonSafe<Record<string, string>>(this.knownHostsFile, {});
     this.knownHosts = loadedHosts && typeof loadedHosts === 'object' ? loadedHosts : {};
+
+    if (fs.existsSync(this.snippetsFile)) {
+      const loadedSnippets = readJsonSafe<SnippetItem[]>(this.snippetsFile, []);
+      this.snippets = Array.isArray(loadedSnippets) ? loadedSnippets : [];
+    } else {
+      this.snippets = createStarterSnippets();
+      this.persistSnippets();
+    }
+
+    const loadedWindow = readJsonSafe<WindowBounds | null>(this.windowStateFile, null);
+    this.windowBounds =
+      loadedWindow &&
+      typeof loadedWindow === 'object' &&
+      typeof loadedWindow.width === 'number' &&
+      typeof loadedWindow.height === 'number'
+        ? loadedWindow
+        : null;
   }
 
   private persistSessions(): void {
@@ -90,6 +223,19 @@ export class SessionStore {
 
   private persistKnownHosts(): void {
     atomicWriteJson(this.knownHostsFile, this.knownHosts);
+  }
+
+  private persistSnippets(): void {
+    atomicWriteJson(this.snippetsFile, this.snippets);
+  }
+
+  getWindowBounds(): WindowBounds | null {
+    return this.windowBounds ? { ...this.windowBounds } : null;
+  }
+
+  saveWindowBounds(bounds: WindowBounds): void {
+    this.windowBounds = { ...bounds };
+    atomicWriteJson(this.windowStateFile, this.windowBounds);
   }
 
   private toPublicJumpHost(j: StoredJumpHost): JumpHostConfig {
@@ -129,6 +275,52 @@ export class SessionStore {
     };
   }
 
+  private toPublicProxy(p?: StoredProxyConfig): ProxyConfig | undefined {
+    if (!p) return undefined;
+    return {
+      type: p.type,
+      host: p.host,
+      port: p.port,
+      username: p.username,
+    };
+  }
+
+  private normalizeProxyInput(
+    input: ProxyConfig | undefined,
+    existing: StoredProxyConfig | undefined,
+  ): StoredProxyConfig | undefined {
+    if (!input || input.type === 'none') return undefined;
+    const port =
+      Number.isInteger(input.port) && input.port > 0 && input.port <= 65535 ? input.port : 7890;
+    const host = (input.host ?? '').trim() || '127.0.0.1';
+    const username = input.username?.trim() || undefined;
+    let encryptedPassword = existing?.encryptedPassword;
+    if (typeof input.password === 'string') {
+      encryptedPassword = input.password ? this.cryptoStore.encrypt(input.password) : undefined;
+    }
+    return {
+      type: input.type,
+      host,
+      port,
+      username,
+      encryptedPassword,
+    };
+  }
+
+  getSessionProxyWithSecret(id: string): ProxyConfig | undefined {
+    const found = this.sessions.find((s) => s.id === id);
+    if (!found?.proxy) return undefined;
+    return {
+      type: found.proxy.type,
+      host: found.proxy.host,
+      port: found.proxy.port,
+      username: found.proxy.username,
+      password: found.proxy.encryptedPassword
+        ? this.cryptoStore.decrypt(found.proxy.encryptedPassword) ?? undefined
+        : undefined,
+    };
+  }
+
   private toPublic(s: StoredSession): SessionConfig {
     const hasSavedSecret =
       s.authType === 'password'
@@ -149,6 +341,9 @@ export class SessionStore {
       monitorEnabled: s.monitorEnabled,
       defaultRemoteDir: s.defaultRemoteDir,
       jumpHosts: (s.jumpHosts ?? []).map((j) => this.toPublicJumpHost(j)),
+      jumpHostsEnabled: s.jumpHostsEnabled ?? true,
+      proxyMode: s.proxyMode ?? 'global',
+      proxy: this.toPublicProxy(s.proxy),
       color: s.color,
       createdAt: s.createdAt,
       updatedAt: s.updatedAt,
@@ -319,6 +514,14 @@ export class SessionStore {
         ? this.normalizeJumpHosts(input.jumpHosts, existing?.jumpHosts, sessionId)
         : existing?.jumpHosts ?? [];
 
+    const proxyMode: SessionProxyMode = input.proxyMode ?? existing?.proxyMode ?? 'global';
+    const proxy =
+      proxyMode === 'custom'
+        ? input.proxy !== undefined
+          ? this.normalizeProxyInput(input.proxy, existing?.proxy)
+          : existing?.proxy
+        : undefined;
+
     const record: StoredSession = {
       id: sessionId,
       name,
@@ -337,6 +540,9 @@ export class SessionStore {
         ? input.defaultRemoteDir.trim() || undefined
         : existing?.defaultRemoteDir,
       jumpHosts,
+      jumpHostsEnabled: input.jumpHostsEnabled ?? existing?.jumpHostsEnabled ?? true,
+      proxyMode,
+      proxy,
       color: input.color ?? existing?.color,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
@@ -369,6 +575,31 @@ export class SessionStore {
       return true;
     }
     return false;
+  }
+
+  clearAllSessions(): number {
+    const count = this.sessions.length;
+    if (count === 0) return 0;
+    this.sessions = [];
+    this.persistSessions();
+    return count;
+  }
+
+  setAllJumpHostsEnabled(enabled: boolean): number {
+    let updated = 0;
+    for (const s of this.sessions) {
+      if (s.jumpHosts && s.jumpHosts.length > 0) {
+        if ((s.jumpHostsEnabled ?? true) !== enabled) {
+          s.jumpHostsEnabled = enabled;
+          s.updatedAt = Date.now();
+          updated += 1;
+        }
+      }
+    }
+    if (updated > 0) {
+      this.persistSessions();
+    }
+    return updated;
   }
 
   duplicateSession(id: string): SessionConfig | null {
@@ -467,6 +698,92 @@ export class SessionStore {
     return imported;
   }
 
+  importSshConfigEntries(
+    entries: SessionInput[],
+    options?: { skipDuplicates?: boolean; groupPrefix?: string },
+  ): { imported: number; skipped: number } {
+    const skipDuplicates = options?.skipDuplicates ?? true;
+    const prefix = (options?.groupPrefix ?? '').trim().replace(/^[\\/]+|[\\/]+$/g, '');
+    let imported = 0;
+    let skipped = 0;
+    const existingKeys = new Set(
+      this.sessions.map(
+        (s) => `${s.name.toLowerCase()}|${s.host.toLowerCase()}|${s.port}|${s.username.toLowerCase()}`,
+      ),
+    );
+    for (const entry of entries) {
+      const key = `${entry.name.trim().toLowerCase()}|${entry.host.trim().toLowerCase()}|${entry.port || 22}|${entry.username.trim().toLowerCase()}`;
+      if (skipDuplicates && existingKeys.has(key)) {
+        skipped += 1;
+        continue;
+      }
+      const nextGroup = prefix
+        ? entry.group
+          ? `${prefix} / ${entry.group}`
+          : prefix
+        : entry.group;
+      this.saveSession({ ...entry, group: nextGroup });
+      existingKeys.add(key);
+      imported += 1;
+    }
+    return { imported, skipped };
+  }
+
+  // Snippets / Quick Commands
+  listSnippets(): SnippetItem[] {
+    return this.snippets
+      .slice()
+      .sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
+  }
+
+  saveSnippet(input: SnippetInput): SnippetItem {
+    const name = input.name.trim();
+    const command = input.command.trim();
+    if (!name) throw new Error('命令名称不能为空');
+    if (!command) throw new Error('命令内容不能为空');
+    const category = input.category.trim() || '常用命令';
+    const now = Date.now();
+    const idx = input.id ? this.snippets.findIndex((s) => s.id === input.id) : -1;
+    const existing = idx >= 0 ? this.snippets[idx] : undefined;
+    const item: SnippetItem = {
+      id: existing?.id ?? crypto.randomUUID(),
+      name,
+      category,
+      command,
+      autoExecute: Boolean(input.autoExecute),
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    if (idx >= 0) this.snippets[idx] = item;
+    else this.snippets.push(item);
+    this.persistSnippets();
+    return { ...item };
+  }
+
+  deleteSnippet(id: string): boolean {
+    const prev = this.snippets.length;
+    this.snippets = this.snippets.filter((s) => s.id !== id);
+    if (this.snippets.length !== prev) {
+      this.persistSnippets();
+      return true;
+    }
+    return false;
+  }
+
+  // Known Hosts
+  listKnownHosts(): KnownHostEntry[] {
+    return Object.entries(this.knownHosts)
+      .map(([hostKeyId, fingerprint]) => ({ hostKeyId, fingerprint }))
+      .sort((a, b) => a.hostKeyId.localeCompare(b.hostKeyId));
+  }
+
+  removeKnownHost(hostKeyId: string): boolean {
+    if (!(hostKeyId in this.knownHosts)) return false;
+    delete this.knownHosts[hostKeyId];
+    this.persistKnownHosts();
+    return true;
+  }
+
   touchLastConnected(id: string): void {
     const existing = this.sessions.find((s) => s.id === id);
     if (!existing) return;
@@ -475,21 +792,44 @@ export class SessionStore {
   }
 
   getSettings(): AppSettings {
-    return { ...this.settings };
+    return {
+      ...this.settings,
+      globalProxy: { ...this.settings.globalProxy },
+    };
   }
 
   updateSettings(patch: Partial<AppSettings>): AppSettings {
+    const nextProxy: ProxyConfig = {
+      ...this.settings.globalProxy,
+      ...(patch.globalProxy ?? {}),
+    };
+    nextProxy.host = (nextProxy.host ?? '').trim() || '127.0.0.1';
+    if (!Number.isInteger(nextProxy.port) || nextProxy.port < 1 || nextProxy.port > 65535) {
+      nextProxy.port = 7890;
+    }
     const next: AppSettings = {
       ...this.settings,
       ...patch,
+      globalProxy: nextProxy,
     };
     if (next.terminalFontSize < 10) next.terminalFontSize = 10;
     if (next.terminalFontSize > 28) next.terminalFontSize = 28;
+    if (!Number.isFinite(next.terminalLineHeight) || next.terminalLineHeight < 1.0) {
+      next.terminalLineHeight = 1.0;
+    }
+    if (next.terminalLineHeight > 1.6) next.terminalLineHeight = 1.6;
+    next.terminalLineHeight = Math.round(next.terminalLineHeight * 100) / 100;
+    if (!Number.isFinite(next.scrollback) || next.scrollback < 1000) next.scrollback = 1000;
+    if (next.scrollback > 50000) next.scrollback = 50000;
+    next.scrollback = Math.round(next.scrollback);
     if (next.monitorIntervalMs < 1000) next.monitorIntervalMs = 1000;
     if (next.monitorIntervalMs > 30000) next.monitorIntervalMs = 30000;
     if (!Number.isFinite(next.uiScale) || next.uiScale < 0.85) next.uiScale = 0.85;
-    if (next.uiScale > 1.75) next.uiScale = 1.75;
+    if (next.uiScale > 1.5) next.uiScale = 1.5;
     next.uiScale = Math.round(next.uiScale * 100) / 100;
+    if (!Number.isFinite(next.sidebarWidth) || next.sidebarWidth < 230) next.sidebarWidth = 230;
+    if (next.sidebarWidth > 560) next.sidebarWidth = 560;
+    next.sidebarWidth = Math.round(next.sidebarWidth);
     this.settings = next;
     this.persistSettings();
     return { ...this.settings };

@@ -4,10 +4,17 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { FileEntryWithStats, SFTPWrapper } from 'ssh2';
 import { formatPermissions } from '../shared/format';
-import type { SftpActionResult, SftpEntry, SftpListResult, TransferItem } from '../shared/types';
+import type {
+  SftpActionResult,
+  SftpEntry,
+  SftpListResult,
+  SftpReadTextResult,
+  TransferItem,
+} from '../shared/types';
 import type { SshManager } from './ssh-manager';
 
 interface RunningTransfer {
+  tabId: string;
   cancel: () => void;
 }
 
@@ -104,7 +111,12 @@ export class SftpService {
         this.cancelTransfer(this.queue[i].item.id);
       }
     }
-    // Note: active streams on a disconnected tab will also terminate via SSH socket close
+    for (const [id, active] of Array.from(this.activeTransfers.entries())) {
+      if (active.tabId === tabId) {
+        this.cancelledIds.add(id);
+        active.cancel();
+      }
+    }
   }
 
   async getHomeDir(tabId: string): Promise<{ ok: boolean; path?: string; error?: string }> {
@@ -201,6 +213,109 @@ export class SftpService {
           }
           sftp.close(handle, (closeErr) => (closeErr ? reject(closeErr) : resolve()));
         });
+      });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async readTextFile(
+    tabId: string,
+    remotePath: string,
+    maxBytes = 2 * 1024 * 1024,
+  ): Promise<SftpReadTextResult> {
+    try {
+      const sftp = await this.sshManager.getSftp(tabId);
+      const target = normalizeRemotePath(remotePath);
+      const stat = await new Promise<{ size: number; mode: number }>((resolve, reject) => {
+        sftp.stat(target, (err, stats) => {
+          if (err || !stats) reject(err ?? new Error('无法读取远端文件状态'));
+          else resolve({ size: stats.size ?? 0, mode: stats.mode ?? 0 });
+        });
+      });
+
+      if (classifyMode(stat.mode) === 'directory') {
+        return { ok: false, error: '目标为目录，无法作为文本编辑' };
+      }
+      if (stat.size > maxBytes) {
+        return {
+          ok: false,
+          error: `文件体积超过在线编辑上限 (${Math.round(maxBytes / 1024 / 1024)} MB)，请下载到本地查看`,
+        };
+      }
+
+      const buf = await new Promise<Buffer>((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        const stream = sftp.createReadStream(target, { autoClose: true });
+        stream.on('data', (chunk: string | Buffer) => {
+          const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          total += b.length;
+          if (total > maxBytes) {
+            stream.destroy(new Error('文件体积超过在线编辑上限'));
+            return;
+          }
+          chunks.push(b);
+        });
+        stream.on('error', (err: Error) => reject(err));
+        stream.on('end', () => resolve(Buffer.concat(chunks)));
+      });
+
+      // Detect binary files by scanning for NUL byte in the first 8 KB
+      const probeLen = Math.min(buf.length, 8192);
+      for (let i = 0; i < probeLen; i++) {
+        if (buf[i] === 0) {
+          return { ok: false, error: '检测到二进制文件，暂不支持在线文本编辑，请下载到本地打开' };
+        }
+      }
+
+      return { ok: true, content: buf.toString('utf8'), size: buf.length };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async writeTextFile(tabId: string, remotePath: string, content: string): Promise<SftpActionResult> {
+    try {
+      const sftp = await this.sshManager.getSftp(tabId);
+      const target = normalizeRemotePath(remotePath);
+      const buf = Buffer.from(content, 'utf8');
+      await new Promise<void>((resolve, reject) => {
+        sftp.open(target, 'w', (openErr, handle) => {
+          if (openErr || !handle) {
+            reject(openErr ?? new Error('无法打开远端文件写入'));
+            return;
+          }
+          const writeNext = (offset: number) => {
+            if (offset >= buf.length) {
+              sftp.close(handle, (closeErr) => (closeErr ? reject(closeErr) : resolve()));
+              return;
+            }
+            const chunkLen = Math.min(32768, buf.length - offset);
+            sftp.write(handle, buf, offset, chunkLen, offset, (writeErr) => {
+              if (writeErr) {
+                sftp.close(handle, () => reject(writeErr));
+                return;
+              }
+              writeNext(offset + chunkLen);
+            });
+          };
+          writeNext(0);
+        });
+      });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async chmod(tabId: string, remotePath: string, mode: number): Promise<SftpActionResult> {
+    try {
+      const sftp = await this.sshManager.getSftp(tabId);
+      const target = normalizeRemotePath(remotePath);
+      await new Promise<void>((resolve, reject) => {
+        sftp.chmod(target, mode & 0o7777, (err) => (err ? reject(err) : resolve()));
       });
       return { ok: true };
     } catch (err) {
@@ -396,6 +511,7 @@ export class SftpService {
             };
 
             this.activeTransfers.set(item.id, {
+              tabId,
               cancel: () => {
                 readStream.destroy();
                 writeStream.destroy();
@@ -576,6 +692,7 @@ export class SftpService {
             };
 
             this.activeTransfers.set(item.id, {
+              tabId,
               cancel: () => {
                 readStream.destroy();
                 writeStream.destroy();

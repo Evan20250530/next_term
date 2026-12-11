@@ -1,5 +1,5 @@
 import { clampPercent } from '../shared/format';
-import type { DiskMountMetrics, NetInterfaceMetrics, ServerMetrics } from '../shared/types';
+import type { DiskMountMetrics, NetInterfaceMetrics, ProcessMetric, ServerMetrics } from '../shared/types';
 
 export const MONITOR_COLLECT_COMMAND = [
   "LC_ALL=C sh -c '",
@@ -8,7 +8,8 @@ export const MONITOR_COLLECT_COMMAND = [
   'echo "===NET==="; cat /proc/net/dev 2>/dev/null;',
   'echo "===DISK==="; if df -P -B1 / >/dev/null 2>&1; then echo "UNIT:B1"; df -P -B1 2>/dev/null; else echo "UNIT:K"; df -P -k 2>/dev/null; fi;',
   'echo "===LOAD==="; cat /proc/loadavg 2>/dev/null; echo "---"; cat /proc/uptime 2>/dev/null;',
-  'echo "===INFO==="; hostname 2>/dev/null; echo "---"; uname -sr 2>/dev/null; echo "---"; nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1',
+  'echo "===INFO==="; hostname 2>/dev/null; echo "---"; uname -sr 2>/dev/null; echo "---"; nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1;',
+  'echo "===PROCS==="; ps -eo pid,comm,%cpu,%mem --sort=-%cpu 2>/dev/null | head -n 6 || true',
   "'",
 ].join(' ');
 
@@ -249,6 +250,26 @@ export function parseInfo(section: string): {
   return { hostname, osInfo, cpuCores };
 }
 
+export function parseTopProcesses(section: string): ProcessMetric[] {
+  const result: ProcessMetric[] = [];
+  for (const rawLine of section.split('\n')) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('PID')) continue;
+    const match = /^(\d+)\s+(.+?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const command = match[2].trim();
+    const cpuPercent = Number(match[3]);
+    const memPercent = Number(match[4]);
+    if (!Number.isFinite(pid) || !Number.isFinite(cpuPercent) || !Number.isFinite(memPercent)) {
+      continue;
+    }
+    result.push({ pid, command, cpuPercent, memPercent });
+    if (result.length >= 5) break;
+  }
+  return result;
+}
+
 export function parseMonitorOutput(
   tabId: string,
   rawOutput: string,
@@ -262,6 +283,7 @@ export function parseMonitorOutput(
   const disks = parseDisks(sections.DISK ?? '');
   const { loadAvg, uptimeSeconds } = parseLoadAndUptime(sections.LOAD ?? '');
   const { hostname, osInfo, cpuCores } = parseInfo(sections.INFO ?? '');
+  const topProcesses = parseTopProcesses(sections.PROCS ?? '');
 
   const supported = Boolean(cpuSample || mem.memTotalBytes > 0);
 
@@ -325,6 +347,7 @@ export function parseMonitorOutput(
     netRxBytesPerSec,
     netTxBytesPerSec,
     netInterfaces,
+    topProcesses,
   };
 
   const snapshot: MonitorPrevSnapshot = {

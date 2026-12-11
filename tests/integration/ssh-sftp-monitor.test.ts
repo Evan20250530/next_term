@@ -20,6 +20,7 @@ const STATUS_CODE = utils.sftp.STATUS_CODE;
 interface TestSshServerHandle {
   port: number;
   rootDir: string;
+  virtualHome: string;
   close: () => Promise<void>;
   lastPtySize: { cols: number; rows: number };
 }
@@ -46,6 +47,8 @@ async function startTestSshServer(options: {
   requireKeyboardInteractive?: boolean;
 }): Promise<TestSshServerHandle> {
   const lastPtySize = { cols: 0, rows: 0 };
+  const virtualHome = '/home/testuser';
+  let monitorTick = 0;
 
   const server = new SshServer({ hostKeys: [options.hostPrivateKey] }, (client) => {
     client.on('error', () => {
@@ -140,6 +143,51 @@ async function startTestSshServer(options: {
 
         session.on('exec', (acceptExec, _reject, info) => {
           const stream = acceptExec();
+          if (process.platform === 'win32' && info.command.includes('===CPU===')) {
+            monitorTick += 1;
+            const userJiffies = 1000 + monitorTick * 240;
+            const sysJiffies = 400 + monitorTick * 110;
+            const idleJiffies = 8000 + monitorTick * 650;
+            const rxBytes = 1_000_000 + monitorTick * 512_000;
+            const txBytes = 500_000 + monitorTick * 256_000;
+            const payload = [
+              '===CPU===',
+              `cpu  ${userJiffies} 10 50 ${idleJiffies} 20 0 ${sysJiffies} 0 0 0`,
+              '===MEM===',
+              'MemTotal:       16384000 kB',
+              'MemFree:         4096000 kB',
+              'MemAvailable:   10240000 kB',
+              'SwapTotal:       2048000 kB',
+              'SwapFree:        1536000 kB',
+              '===NET===',
+              'Inter-| Receive | Transmit',
+              ' face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed',
+              '    lo: 1000 10 0 0 0 0 0 0 1000 10 0 0 0 0 0 0',
+              `  eth0: ${rxBytes} 500 0 0 0 0 0 0 ${txBytes} 300 0 0 0 0 0 0`,
+              '===DISK===',
+              'UNIT:B1',
+              'Filesystem     1B-blocks        Used   Available Capacity Mounted on',
+              '/dev/sda1   100000000000 42000000000 58000000000      42% /',
+              '===LOAD===',
+              '0.52 0.41 0.33 1/210 1234',
+              '---',
+              `${3600 + monitorTick * 2}.50 14000.00`,
+              '===INFO===',
+              'win-mock-linux',
+              '---',
+              'Linux 6.8.0-nextterm-test',
+              '---',
+              '8',
+              '===PROCS===',
+              '  PID COMMAND         %CPU %MEM',
+              ' 1024 node            12.4  4.2',
+              '  842 nginx            2.1  1.0',
+            ].join('\n');
+            stream.write(payload);
+            stream.exit(0);
+            stream.end();
+            return;
+          }
           cpExec(info.command, { maxBuffer: 2 * 1024 * 1024 }, (_err, stdout, stderr) => {
             if (stdout) stream.write(stdout);
             if (stderr) stream.stderr.write(stderr);
@@ -166,12 +214,31 @@ async function startTestSshServer(options: {
             if (remotePath === '.' || remotePath === '' || remotePath === '/') {
               return options.rootDir;
             }
-            const clean = path.posix.normalize(remotePath);
-            // If already pointing inside sandbox (from REALPATH)
-            if (clean === options.rootDir || clean.startsWith(`${options.rootDir}/`)) {
-              return clean;
+            const clean = path.posix.normalize(remotePath.replace(/\\/g, '/'));
+            if (clean === virtualHome) {
+              return options.rootDir;
             }
-            return path.join(options.rootDir, clean.replace(/^\/+/, ''));
+            if (clean.startsWith(`${virtualHome}/`)) {
+              const rel = clean.slice(virtualHome.length + 1);
+              return path.join(options.rootDir, ...rel.split('/'));
+            }
+            const rootPosix = options.rootDir.replace(/\\/g, '/');
+            if (clean === rootPosix || clean === `/${rootPosix}`) {
+              return options.rootDir;
+            }
+            if (clean.startsWith(`${rootPosix}/`) || clean.startsWith(`/${rootPosix}/`)) {
+              const rel = clean.replace(/^\/?/, '').slice(rootPosix.length + 1);
+              return path.join(options.rootDir, ...rel.split('/'));
+            }
+            return path.join(options.rootDir, ...clean.replace(/^\/+/, '').split('/'));
+          };
+
+          const toVirtualPosix = (remotePath: string): string => {
+            if (remotePath === '.' || remotePath === '' || remotePath === virtualHome) {
+              return virtualHome;
+            }
+            const clean = path.posix.normalize(remotePath.replace(/\\/g, '/'));
+            return clean.startsWith('/') ? clean : path.posix.join(virtualHome, clean);
           };
 
           const statToAttrs = (st: fs.Stats) => ({
@@ -191,9 +258,9 @@ async function startTestSshServer(options: {
           };
 
           sftpStream.on('REALPATH', (reqid: number, reqPath: string) => {
-            const abs = resolveSandbox(reqPath);
+            const vpath = toVirtualPosix(reqPath);
             sftpStream.name(reqid, [
-              { filename: abs, longname: abs, attrs: { mode: 0o040755, uid: 0, gid: 0, size: 0, atime: 0, mtime: 0 } },
+              { filename: vpath, longname: vpath, attrs: { mode: 0o040755, uid: 0, gid: 0, size: 0, atime: 0, mtime: 0 } },
             ]);
           });
 
@@ -352,6 +419,18 @@ async function startTestSshServer(options: {
               sftpStream.status(reqid, STATUS_CODE.FAILURE);
             }
           });
+
+          sftpStream.on('SETSTAT', (reqid: number, reqPath: string, attrs: { mode?: number }) => {
+            try {
+              const abs = resolveSandbox(reqPath);
+              if (attrs && typeof attrs.mode === 'number') {
+                fs.chmodSync(abs, attrs.mode & 0o777);
+              }
+              sftpStream.status(reqid, STATUS_CODE.OK);
+            } catch {
+              sftpStream.status(reqid, STATUS_CODE.FAILURE);
+            }
+          });
         });
       });
     });
@@ -367,6 +446,7 @@ async function startTestSshServer(options: {
   return {
     port,
     rootDir: options.rootDir,
+    virtualHome,
     lastPtySize,
     close: () =>
       new Promise<void>((resolve) => {
@@ -600,7 +680,7 @@ describe('End-to-End SSH + SFTP + Remote Monitoring integration', () => {
     // --- SFTP Tests on the SAME SSH connection ---
     const home = await sftpService.getHomeDir(tabId);
     expect(home.ok).toBe(true);
-    expect(home.path).toBe(serverRoot);
+    expect(home.path).toBe(server.virtualHome);
 
     const list1 = await sftpService.listDir(tabId, '~');
     expect(list1.ok).toBe(true);
@@ -610,7 +690,7 @@ describe('End-to-End SSH + SFTP + Remote Monitoring integration', () => {
     expect(list1.entries.some((e) => e.name === 'hello.txt' && e.type === 'file')).toBe(true);
 
     // Mkdir
-    const newDirRemote = path.posix.join(serverRoot, 'uploads');
+    const newDirRemote = path.posix.join(server.virtualHome, 'uploads');
     expect((await sftpService.mkdir(tabId, newDirRemote)).ok).toBe(true);
 
     // Upload a 1.2 MB binary file + nested folder
@@ -675,6 +755,49 @@ describe('End-to-End SSH + SFTP + Remote Monitoring integration', () => {
     expect(badList.ok).toBe(false);
     expect(badList.error).toBeTruthy();
 
+    // Online text read/write + binary guard + chmod
+    const textRead = await sftpService.readTextFile(
+      tabId,
+      path.posix.join(server.virtualHome, 'hello.txt'),
+    );
+    expect(textRead.ok).toBe(true);
+    expect(textRead.content).toBe('Hello from remote server!');
+
+    const editTarget = path.posix.join(server.virtualHome, 'edited.conf');
+    const writeRes = await sftpService.writeTextFile(tabId, editTarget, 'port=8080\n# 中文配置\n');
+    expect(writeRes.ok).toBe(true);
+    const readBack = await sftpService.readTextFile(tabId, editTarget);
+    expect(readBack.ok).toBe(true);
+    expect(readBack.content).toBe('port=8080\n# 中文配置\n');
+
+    const binPath = path.join(serverRoot, 'binary.dat');
+    await fsp.writeFile(binPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+    const binRead = await sftpService.readTextFile(
+      tabId,
+      path.posix.join(server.virtualHome, 'binary.dat'),
+    );
+    expect(binRead.ok).toBe(false);
+
+    const chmodRes = await sftpService.chmod(tabId, editTarget, 0o644);
+    expect(chmodRes.ok).toBe(true);
+    await sftpService.deletePath(tabId, editTarget, false);
+    await sftpService.deletePath(tabId, path.posix.join(server.virtualHome, 'binary.dat'), false);
+
+    // Test connection API without disturbing active tab
+    const testOk = await sshManager.testConnection({
+      tabId: '__test__',
+      sessionId: saved.id,
+      host: saved.host,
+      port: saved.port,
+      username: saved.username,
+      authType: saved.authType,
+      cols: 80,
+      rows: 24,
+    });
+    expect(testOk.ok).toBe(true);
+    expect(testOk.latencyMs).toBeGreaterThanOrEqual(1);
+    expect(sshManager.isConnected(tabId)).toBe(true);
+
     // Guard against deleting root '/'
     expect((await sftpService.deletePath(tabId, '/', true)).ok).toBe(false);
 
@@ -702,6 +825,7 @@ describe('End-to-End SSH + SFTP + Remote Monitoring integration', () => {
     expect(latest.rootDisk?.mount).toBe('/');
     expect(latest.rootDisk?.totalBytes).toBeGreaterThan(0);
     expect(latest.uptimeSeconds).toBeGreaterThan(0);
+    expect(latest.rttMs).toBeGreaterThanOrEqual(1);
     expect(latest.netRxBytesPerSec).toBeGreaterThanOrEqual(0);
     expect(latest.netTxBytesPerSec).toBeGreaterThanOrEqual(0);
 
@@ -859,10 +983,11 @@ describe('End-to-End SSH + SFTP + Remote Monitoring integration', () => {
       expect(list.ok).toBe(true);
       expect(list.entries.some((e) => e.name === 'hello.txt')).toBe(true);
 
-      const createdFile = path.posix.join(serverRoot, 'jump-created.txt');
-      expect((await sftpService.createFile(tabId, createdFile)).ok).toBe(true);
-      expect(fs.existsSync(createdFile)).toBe(true);
-      expect((await sftpService.deletePath(tabId, createdFile, false)).ok).toBe(true);
+      const createdFileRemote = path.posix.join(server.virtualHome, 'jump-created.txt');
+      const createdFileLocal = path.join(serverRoot, 'jump-created.txt');
+      expect((await sftpService.createFile(tabId, createdFileRemote)).ok).toBe(true);
+      expect(fs.existsSync(createdFileLocal)).toBe(true);
+      expect((await sftpService.deletePath(tabId, createdFileRemote, false)).ok).toBe(true);
 
       // Remote monitoring works through 2 jump hosts
       monitorService.start(tabId, 1000);

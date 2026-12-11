@@ -15,6 +15,18 @@ export const PromptAuthModal: React.FC = () => {
     if (authPrompt) setSecret('');
   }, [authPrompt]);
 
+  useEffect(() => {
+    if (!authPrompt && !hostKeyPrompt) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (authPrompt) closeAuthPrompt();
+        if (hostKeyPrompt) closeHostKeyPrompt();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [authPrompt, hostKeyPrompt, closeAuthPrompt, closeHostKeyPrompt]);
+
   if (authPrompt) {
     const { target } = authPrompt;
     const isPassphrase = target.authType === 'privateKey';

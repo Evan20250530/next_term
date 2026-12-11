@@ -1,6 +1,22 @@
+import type { TerminalThemeId } from './themes';
+
 export type AuthType = 'password' | 'privateKey';
 
-export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected' | 'error';
+export type ConnectionStatus = 'connecting' | 'reconnecting' | 'connected' | 'disconnected' | 'error';
+
+export type CursorStyle = 'bar' | 'block' | 'underline';
+
+export type ProxyType = 'none' | 'socks5' | 'http';
+
+export type SessionProxyMode = 'global' | 'direct' | 'custom';
+
+export interface ProxyConfig {
+  type: ProxyType;
+  host: string;
+  port: number;
+  username?: string;
+  password?: string;
+}
 
 export interface JumpHostConfig {
   id: string;
@@ -45,6 +61,9 @@ export interface SessionConfig {
   monitorEnabled: boolean;
   defaultRemoteDir?: string;
   jumpHosts: JumpHostConfig[];
+  jumpHostsEnabled: boolean;
+  proxyMode: SessionProxyMode;
+  proxy?: ProxyConfig;
   color?: string;
   createdAt: number;
   updatedAt: number;
@@ -68,6 +87,9 @@ export interface SessionInput {
   monitorEnabled?: boolean;
   defaultRemoteDir?: string;
   jumpHosts?: JumpHostInput[];
+  jumpHostsEnabled?: boolean;
+  proxyMode?: SessionProxyMode;
+  proxy?: ProxyConfig;
   color?: string;
 }
 
@@ -100,6 +122,9 @@ export interface ConnectRequest {
   privateKeyPath?: string;
   passphrase?: string;
   jumpHosts?: JumpHostInput[];
+  jumpHostsEnabled?: boolean;
+  proxyMode?: SessionProxyMode;
+  proxy?: ProxyConfig;
   cols: number;
   rows: number;
   keepaliveInterval?: number;
@@ -115,6 +140,45 @@ export interface ConnectResult {
   hostKeyMismatch?: HostKeyMismatchInfo;
 }
 
+export interface TestConnectionResult {
+  ok: boolean;
+  latencyMs?: number;
+  error?: string;
+  code?: 'AUTH_REQUIRED' | 'HOST_KEY_MISMATCH' | 'CONNECTION_FAILED';
+  hostKeyMismatch?: HostKeyMismatchInfo;
+}
+
+export interface SnippetItem {
+  id: string;
+  name: string;
+  category: string;
+  command: string;
+  autoExecute: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SnippetInput {
+  id?: string;
+  name: string;
+  category: string;
+  command: string;
+  autoExecute: boolean;
+}
+
+export interface KnownHostEntry {
+  hostKeyId: string;
+  fingerprint: string;
+}
+
+export interface WindowBounds {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+  maximized?: boolean;
+}
+
 export interface SshDataEvent {
   tabId: string;
   data: string;
@@ -125,6 +189,9 @@ export interface SshStatusEvent {
   status: ConnectionStatus;
   message?: string;
   hostKeyMismatch?: HostKeyMismatchInfo;
+  reconnectAttempt?: number;
+  reconnectMaxAttempts?: number;
+  reconnectNextAt?: number;
 }
 
 export interface SftpEntry {
@@ -146,6 +213,13 @@ export interface SftpListResult {
 
 export interface SftpActionResult {
   ok: boolean;
+  error?: string;
+}
+
+export interface SftpReadTextResult {
+  ok: boolean;
+  content?: string;
+  size?: number;
   error?: string;
 }
 
@@ -185,11 +259,19 @@ export interface NetInterfaceMetrics {
   txTotalBytes: number;
 }
 
+export interface ProcessMetric {
+  pid: number;
+  command: string;
+  cpuPercent: number;
+  memPercent: number;
+}
+
 export interface ServerMetrics {
   tabId: string;
   timestamp: number;
   supported: boolean;
   error?: string;
+  rttMs?: number;
   hostname?: string;
   osInfo?: string;
   cpuCores?: number;
@@ -208,27 +290,78 @@ export interface ServerMetrics {
   netRxBytesPerSec: number;
   netTxBytesPerSec: number;
   netInterfaces: NetInterfaceMetrics[];
+  topProcesses?: ProcessMetric[];
 }
 
 export interface AppSettings {
   terminalFontSize: number;
+  terminalFontFamily: string;
+  terminalLineHeight: number;
+  terminalTheme: TerminalThemeId;
+  cursorStyle: CursorStyle;
+  cursorBlink: boolean;
+  scrollback: number;
   monitorIntervalMs: number;
   monitorExpanded: boolean;
   showHiddenFiles: boolean;
   rightClickPaste: boolean;
   copyOnSelect: boolean;
   followTerminalDir: boolean;
+  confirmBeforeClose: boolean;
+  autoReconnect: boolean;
+  compactSessionList: boolean;
+  globalProxy: ProxyConfig;
   uiScale: number;
+  sidebarWidth: number;
+}
+
+export interface MobaParsedSession extends SessionInput {
+  warnings?: string[];
+}
+
+export interface MobaParseResult {
+  ok: boolean;
+  cancelled?: boolean;
+  sourcePath?: string;
+  sessions: MobaParsedSession[];
+  skippedNonSsh: number;
+  error?: string;
 }
 
 export interface NextTermAPI {
+  platform: string;
+
   // Sessions
   listSessions: () => Promise<SessionConfig[]>;
   saveSession: (input: SessionInput) => Promise<SessionConfig>;
   deleteSession: (id: string) => Promise<boolean>;
+  clearAllSessions: () => Promise<number>;
+  setAllJumpHostsEnabled: (enabled: boolean) => Promise<number>;
   duplicateSession: (id: string) => Promise<SessionConfig | null>;
   exportSessions: () => Promise<{ ok: boolean; cancelled?: boolean; filePath?: string; error?: string }>;
   importSessions: () => Promise<{ ok: boolean; cancelled?: boolean; imported?: number; error?: string }>;
+  importSshConfig: () => Promise<{
+    ok: boolean;
+    imported?: number;
+    skipped?: number;
+    sourcePath?: string;
+    error?: string;
+  }>;
+  detectMobaXtermConfig: () => Promise<{ found: boolean; path?: string }>;
+  previewMobaXtermConfig: (filePath?: string) => Promise<MobaParseResult>;
+  importMobaXtermSessions: (
+    entries: SessionInput[],
+    options?: { skipDuplicates?: boolean; groupPrefix?: string },
+  ) => Promise<{ ok: boolean; imported: number; skipped: number; error?: string }>;
+
+  // Snippets / Quick Commands
+  listSnippets: () => Promise<SnippetItem[]>;
+  saveSnippet: (input: SnippetInput) => Promise<SnippetItem>;
+  deleteSnippet: (id: string) => Promise<boolean>;
+
+  // Known Hosts
+  listKnownHosts: () => Promise<KnownHostEntry[]>;
+  removeKnownHost: (hostKeyId: string) => Promise<boolean>;
 
   // Settings
   getSettings: () => Promise<AppSettings>;
@@ -236,9 +369,13 @@ export interface NextTermAPI {
 
   // SSH
   sshConnect: (req: ConnectRequest) => Promise<ConnectResult>;
+  sshTestConnection: (req: ConnectRequest) => Promise<TestConnectionResult>;
+  testProxy: (proxy: ProxyConfig) => Promise<{ ok: boolean; latencyMs?: number; error?: string }>;
   sshWrite: (tabId: string, data: string) => void;
   sshResize: (tabId: string, cols: number, rows: number) => void;
   sshDisconnect: (tabId: string) => Promise<void>;
+  sshCancelReconnect: (tabId: string) => Promise<void>;
+  sshRetryReconnectNow: (tabId?: string) => Promise<void>;
   onSshData: (cb: (event: SshDataEvent) => void) => () => void;
   onSshStatus: (cb: (event: SshStatusEvent) => void) => () => void;
 
@@ -247,6 +384,9 @@ export interface NextTermAPI {
   sftpList: (tabId: string, remotePath: string) => Promise<SftpListResult>;
   sftpMkdir: (tabId: string, remotePath: string) => Promise<SftpActionResult>;
   sftpCreateFile: (tabId: string, remotePath: string) => Promise<SftpActionResult>;
+  sftpReadText: (tabId: string, remotePath: string) => Promise<SftpReadTextResult>;
+  sftpWriteText: (tabId: string, remotePath: string, content: string) => Promise<SftpActionResult>;
+  sftpChmod: (tabId: string, remotePath: string, mode: number) => Promise<SftpActionResult>;
   sftpRename: (tabId: string, oldPath: string, newPath: string) => Promise<SftpActionResult>;
   sftpDelete: (tabId: string, remotePath: string, isDirectory: boolean) => Promise<SftpActionResult>;
   sftpUploadFiles: (tabId: string, remoteDir: string, localPaths: string[]) => Promise<{ ok: boolean; started: number; error?: string }>;
@@ -266,7 +406,10 @@ export interface NextTermAPI {
   pickUploadFolder: () => Promise<string | null>;
   getPathForFile: (file: File) => string;
   showItemInFolder: (localPath: string) => Promise<void>;
+  saveTerminalLog: (suggestedName: string, content: string) => Promise<{ ok: boolean; cancelled?: boolean; filePath?: string; error?: string }>;
   setZoomFactor: (factor: number) => void;
   openExternal: (url: string) => Promise<void>;
   getAppVersion: () => Promise<string>;
+  confirmAppClose: () => Promise<void>;
+  onAppCloseRequested: (cb: () => void) => () => void;
 }

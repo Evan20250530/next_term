@@ -3,16 +3,30 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
+  CheckCircle2,
+  Eye,
+  EyeOff,
   FolderKey,
   GitFork,
+  Globe,
   Laptop,
+  Loader2,
+  PlugZap,
   Plus,
   Server,
   Sliders,
   Trash2,
   X,
 } from 'lucide-react';
-import type { AuthType, JumpHostInput, SessionInput } from '../../shared/types';
+import type {
+  AuthType,
+  ConnectRequest,
+  JumpHostInput,
+  ProxyConfig,
+  ProxyType,
+  SessionInput,
+  SessionProxyMode,
+} from '../../shared/types';
 import { useAppStore } from '../store/useAppStore';
 
 const COLORS = ['#3b82f6', '#22c55e', '#f59e0b', '#ef4444', '#a855f7', '#06b6d4', '#ec4899'];
@@ -41,6 +55,7 @@ function makeDraftKey(): string {
 export const SessionModal: React.FC = () => {
   const modal = useAppStore((s) => s.sessionModal);
   const sessions = useAppStore((s) => s.sessions);
+  const globalProxy = useAppStore((s) => s.settings.globalProxy);
   const closeSessionModal = useAppStore((s) => s.closeSessionModal);
   const saveSession = useAppStore((s) => s.saveSession);
   const connectSession = useAppStore((s) => s.connectSession);
@@ -65,13 +80,26 @@ export const SessionModal: React.FC = () => {
   const [keepaliveSec, setKeepaliveSec] = useState('15');
   const [monitorEnabled, setMonitorEnabled] = useState(true);
   const [jumps, setJumps] = useState<JumpDraft[]>([]);
+  const [jumpHostsEnabled, setJumpHostsEnabled] = useState(true);
+  const [proxyMode, setProxyMode] = useState<SessionProxyMode>('global');
+  const [proxyType, setProxyType] = useState<ProxyType>('socks5');
+  const [proxyHost, setProxyHost] = useState('127.0.0.1');
+  const [proxyPort, setProxyPort] = useState('7890');
+  const [proxyUser, setProxyUser] = useState('');
+  const [proxyPass, setProxyPass] = useState('');
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testNotice, setTestNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     if (!modal.open) return;
     setError('');
     setSaving(false);
+    setTesting(false);
+    setTestNotice(null);
+    setShowPassword(false);
     setPassword('');
     setPassphrase('');
     setSection(modal.initialSection ?? 'basic');
@@ -89,6 +117,13 @@ export const SessionModal: React.FC = () => {
       setDefaultRemoteDir(editing.defaultRemoteDir ?? '');
       setKeepaliveSec(String(Math.round((editing.keepaliveInterval || 15000) / 1000)));
       setMonitorEnabled(editing.monitorEnabled ?? true);
+      setJumpHostsEnabled(editing.jumpHostsEnabled ?? true);
+      setProxyMode(editing.proxyMode ?? 'global');
+      setProxyType(editing.proxy?.type && editing.proxy.type !== 'none' ? editing.proxy.type : 'socks5');
+      setProxyHost(editing.proxy?.host ?? '127.0.0.1');
+      setProxyPort(String(editing.proxy?.port ?? 7890));
+      setProxyUser(editing.proxy?.username ?? '');
+      setProxyPass('');
       setJumps(
         (editing.jumpHosts ?? []).map((j) => ({
           localKey: j.id || makeDraftKey(),
@@ -120,9 +155,25 @@ export const SessionModal: React.FC = () => {
       setDefaultRemoteDir('');
       setKeepaliveSec('15');
       setMonitorEnabled(true);
+      setJumpHostsEnabled(true);
+      setProxyMode('global');
+      setProxyType('socks5');
+      setProxyHost('127.0.0.1');
+      setProxyPort('7890');
+      setProxyUser('');
+      setProxyPass('');
       setJumps([]);
     }
   }, [modal.open, editing, modal.defaultGroup, modal.initialSection]);
+
+  useEffect(() => {
+    if (!modal.open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeSessionModal();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [modal.open, closeSessionModal]);
 
   if (!modal.open) return null;
 
@@ -205,30 +256,31 @@ export const SessionModal: React.FC = () => {
     });
   };
 
-  const handleSave = async (connectAfter: boolean) => {
+  const buildValidatedDraft = (): { input: SessionInput; testReq: ConnectRequest } | null => {
     setError('');
+    setTestNotice(null);
     const trimmedHost = host.trim();
     const trimmedUser = username.trim();
     const parsedPort = Number(port);
     if (!trimmedHost) {
       setSection('basic');
       setError('请输入目标服务器 IP 或域名');
-      return;
+      return null;
     }
     if (!trimmedUser) {
       setSection('basic');
       setError('请输入登录用户名');
-      return;
+      return null;
     }
     if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
       setSection('basic');
       setError('端口号必须为 1 - 65535 之间的整数');
-      return;
+      return null;
     }
     if (authType === 'privateKey' && !privateKeyPath.trim()) {
       setSection('basic');
       setError('请选择目标服务器的 SSH 私钥文件');
-      return;
+      return null;
     }
 
     const jumpHostInputs: JumpHostInput[] = [];
@@ -239,7 +291,7 @@ export const SessionModal: React.FC = () => {
         if (!linked) {
           setSection('jump');
           setError(`跳板机 ${i + 1} 关联的会话不存在`);
-          return;
+          return null;
         }
         jumpHostInputs.push({
           id: j.id,
@@ -259,17 +311,17 @@ export const SessionModal: React.FC = () => {
         if (!jHost || !jUser) {
           setSection('jump');
           setError(`请填写跳板机 ${i + 1} 的主机地址和用户名`);
-          return;
+          return null;
         }
         if (!Number.isInteger(jPort) || jPort < 1 || jPort > 65535) {
           setSection('jump');
           setError(`跳板机 ${i + 1} 的端口号无效`);
-          return;
+          return null;
         }
         if (j.authType === 'privateKey' && !j.privateKeyPath.trim()) {
           setSection('jump');
           setError(`请选择跳板机 ${i + 1} 的私钥文件`);
-          return;
+          return null;
         }
         jumpHostInputs.push({
           id: j.id,
@@ -288,6 +340,23 @@ export const SessionModal: React.FC = () => {
 
     const parsedKeepalive = Math.max(0, Math.min(300, Number(keepaliveSec) || 15)) * 1000;
 
+    let customProxy: ProxyConfig | undefined;
+    if (proxyMode === 'custom') {
+      const pPort = Number(proxyPort);
+      if (!proxyHost.trim() || !Number.isInteger(pPort) || pPort < 1 || pPort > 65535) {
+        setSection('jump');
+        setError('请填写有效的自定义本地代理地址与端口 (1 - 65535)');
+        return null;
+      }
+      customProxy = {
+        type: proxyType === 'none' ? 'socks5' : proxyType,
+        host: proxyHost.trim(),
+        port: pPort,
+        username: proxyUser.trim() || undefined,
+        password: proxyPass || undefined,
+      };
+    }
+
     const input: SessionInput = {
       id: editing?.id,
       name: name.trim() || `${trimmedUser}@${trimmedHost}`,
@@ -301,15 +370,70 @@ export const SessionModal: React.FC = () => {
       password: authType === 'password' && password ? password : undefined,
       passphrase: authType === 'privateKey' && passphrase ? passphrase : undefined,
       jumpHosts: jumpHostInputs,
+      jumpHostsEnabled,
+      proxyMode,
+      proxy: customProxy,
       keepaliveInterval: parsedKeepalive,
       monitorEnabled,
       defaultRemoteDir: defaultRemoteDir.trim() || undefined,
       color,
     };
 
+    const testReq: ConnectRequest = {
+      tabId: '__test__',
+      sessionId: editing?.id,
+      host: trimmedHost,
+      port: parsedPort,
+      username: trimmedUser,
+      authType,
+      password: authType === 'password' && password ? password : undefined,
+      privateKeyPath: authType === 'privateKey' ? privateKeyPath.trim() : undefined,
+      passphrase: authType === 'privateKey' && passphrase ? passphrase : undefined,
+      jumpHosts: jumpHostInputs,
+      jumpHostsEnabled,
+      proxyMode,
+      proxy: customProxy,
+      cols: 80,
+      rows: 24,
+    };
+
+    return { input, testReq };
+  };
+
+  const handleTestConnection = async () => {
+    const built = buildValidatedDraft();
+    if (!built) return;
+    setTesting(true);
+    try {
+      const res = await window.nextTerm.sshTestConnection(built.testReq);
+      if (res.ok) {
+        setTestNotice({
+          ok: true,
+          text: `连接测试成功（SSH 握手耗时 ${res.latencyMs ?? 1} ms）`,
+        });
+      } else {
+        setTestNotice({
+          ok: false,
+          text: res.error || '连接失败',
+        });
+      }
+    } catch (err) {
+      setTestNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleSave = async (connectAfter: boolean) => {
+    const built = buildValidatedDraft();
+    if (!built) return;
+
     try {
       setSaving(true);
-      const saved = await saveSession(input);
+      const saved = await saveSession(built.input);
       closeSessionModal();
       if (connectAfter) {
         await connectSession(saved);
@@ -357,8 +481,12 @@ export const SessionModal: React.FC = () => {
             onClick={() => setSection('jump')}
           >
             <GitFork size={13} />
-            跳板机 (SSH Gateway)
-            {jumps.length > 0 && <span className="modal-tab-badge">{jumps.length}</span>}
+            跳板机 / 本地代理
+            {jumps.length > 0 && (
+              <span className="modal-tab-badge">
+                {jumpHostsEnabled ? jumps.length : '已绕过'}
+              </span>
+            )}
           </button>
           <button
             type="button"
@@ -374,6 +502,16 @@ export const SessionModal: React.FC = () => {
           {error && (
             <div className="sftp-error" style={{ margin: 0 }}>
               {error}
+            </div>
+          )}
+
+          {testNotice && (
+            <div
+              className={testNotice.ok ? 'test-success-banner' : 'sftp-error'}
+              style={{ margin: 0 }}
+            >
+              {testNotice.ok && <CheckCircle2 size={14} />}
+              <span>{testNotice.text}</span>
             </div>
           )}
 
@@ -457,17 +595,27 @@ export const SessionModal: React.FC = () => {
                       <span style={{ color: 'var(--text-3)' }}>（已保存加密密码，留空保持不变）</span>
                     )}
                   </label>
-                  <input
-                    type="password"
-                    className="input"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder={
-                      editing?.hasSavedSecret && editing.authType === 'password'
-                        ? '••••••••（留空不修改）'
-                        : '留空则连接时弹窗询问'
-                    }
-                  />
+                  <div className="input-row">
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      className="input"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder={
+                        editing?.hasSavedSecret && editing.authType === 'password'
+                          ? '••••••••（留空不修改）'
+                          : '留空则连接时弹窗询问'
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setShowPassword((v) => !v)}
+                      title={showPassword ? '隐藏密码' : '显示密码'}
+                    >
+                      {showPassword ? <EyeOff size={13} /> : <Eye size={13} />}
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <>
@@ -553,7 +701,7 @@ export const SessionModal: React.FC = () => {
             </div>
           )}
 
-          {/* JUMP HOST (SSH GATEWAY) TAB */}
+          {/* JUMP HOST (SSH GATEWAY) & LOCAL VPN PROXY TAB */}
           {section === 'jump' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               {/* Visual Route Topology */}
@@ -562,21 +710,130 @@ export const SessionModal: React.FC = () => {
                   <Laptop size={13} color="#94a3b8" />
                   本机
                 </span>
-                {jumps.map((j, idx) => (
-                  <React.Fragment key={j.localKey}>
-                    <ArrowRight size={13} color="#60a5fa" />
-                    <span className="route-node jump">
-                      <GitFork size={13} color="#fbbf24" />
-                      {j.label || j.host || `跳板机 ${idx + 1}`}
+                {proxyMode === 'global' && globalProxy.type !== 'none' && (
+                  <>
+                    <ArrowRight size={13} color="#38bdf8" />
+                    <span className="route-node proxy">
+                      <Globe size={13} color="#38bdf8" />
+                      本地 {globalProxy.type.toUpperCase()} ({globalProxy.host}:{globalProxy.port})
                     </span>
-                  </React.Fragment>
-                ))}
+                  </>
+                )}
+                {proxyMode === 'custom' && (
+                  <>
+                    <ArrowRight size={13} color="#38bdf8" />
+                    <span className="route-node proxy">
+                      <Globe size={13} color="#38bdf8" />
+                      本地 {proxyType.toUpperCase()} ({proxyHost || '127.0.0.1'}:{proxyPort || '7890'})
+                    </span>
+                  </>
+                )}
+                {jumpHostsEnabled &&
+                  jumps.map((j, idx) => (
+                    <React.Fragment key={j.localKey}>
+                      <ArrowRight size={13} color="#60a5fa" />
+                      <span className="route-node jump">
+                        <GitFork size={13} color="#fbbf24" />
+                        {j.label || j.host || `跳板机 ${idx + 1}`}
+                      </span>
+                    </React.Fragment>
+                  ))}
                 <ArrowRight size={13} color="#22c55e" />
                 <span className="route-node target">
                   <Server size={13} color="#4ade80" />
                   {host.trim() ? `${host.trim()}:${port || '22'}` : '目标服务器'}
                 </span>
               </div>
+
+              {/* Local VPN / Proxy Selector */}
+              <div className="jump-card" style={{ gap: 8 }}>
+                <div className="form-grid" style={{ gap: 9 }}>
+                  <div className="field" style={{ gridColumn: 'span 12' }}>
+                    <label>本地 VPN / 代理设置</label>
+                    <select
+                      className="select"
+                      value={proxyMode}
+                      onChange={(e) => setProxyMode(e.target.value as SessionProxyMode)}
+                    >
+                      <option value="global">
+                        跟随全局代理（当前全局：
+                        {globalProxy.type === 'none'
+                          ? '关闭 / TUN 自动接管'
+                          : `${globalProxy.type.toUpperCase()} ${globalProxy.host}:${globalProxy.port}`}
+                        ）
+                      </option>
+                      <option value="direct">直连（此会话不走全局代理）</option>
+                      <option value="custom">为此会话单独指定 SOCKS5 / HTTP 本地代理</option>
+                    </select>
+                  </div>
+
+                  {proxyMode === 'custom' && (
+                    <>
+                      <div className="field" style={{ gridColumn: 'span 4' }}>
+                        <label>代理协议</label>
+                        <select
+                          className="select"
+                          value={proxyType === 'none' ? 'socks5' : proxyType}
+                          onChange={(e) => setProxyType(e.target.value as ProxyType)}
+                        >
+                          <option value="socks5">SOCKS5</option>
+                          <option value="http">HTTP CONNECT</option>
+                        </select>
+                      </div>
+                      <div className="field" style={{ gridColumn: 'span 5' }}>
+                        <label>代理地址</label>
+                        <input
+                          className="input input-mono"
+                          value={proxyHost}
+                          onChange={(e) => setProxyHost(e.target.value)}
+                          placeholder="127.0.0.1"
+                        />
+                      </div>
+                      <div className="field" style={{ gridColumn: 'span 3' }}>
+                        <label>端口</label>
+                        <input
+                          className="input input-mono"
+                          value={proxyPort}
+                          onChange={(e) => setProxyPort(e.target.value)}
+                          placeholder="7890"
+                        />
+                      </div>
+                      <div className="field" style={{ gridColumn: 'span 6' }}>
+                        <label>代理用户名（可选）</label>
+                        <input
+                          className="input input-mono"
+                          value={proxyUser}
+                          onChange={(e) => setProxyUser(e.target.value)}
+                          placeholder="本地 VPN 通常留空"
+                        />
+                      </div>
+                      <div className="field" style={{ gridColumn: 'span 6' }}>
+                        <label>代理密码（可选）</label>
+                        <input
+                          type="password"
+                          className="input"
+                          value={proxyPass}
+                          onChange={(e) => setProxyPass(e.target.value)}
+                          placeholder="留空不修改 / 无密码"
+                        />
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {jumps.length > 0 && (
+                <label className="checkbox-label" style={{ width: 'fit-content' }}>
+                  <input
+                    type="checkbox"
+                    checked={jumpHostsEnabled}
+                    onChange={(e) => setJumpHostsEnabled(e.target.checked)}
+                  />
+                  <span style={{ color: 'var(--text-1)' }}>
+                    启用下方 SSH 跳板机中转（取消勾选可临时绕过跳板机直连 / 仅走本地 VPN，保留原配置）
+                  </span>
+                </label>
+              )}
 
               {/* Add Jump Controls */}
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -875,16 +1132,27 @@ export const SessionModal: React.FC = () => {
         </div>
 
         <div className="modal-footer">
+          <button
+            type="button"
+            className="btn"
+            style={{ marginRight: 'auto' }}
+            disabled={testing || saving}
+            onClick={() => void handleTestConnection()}
+            title="验证主机可达性、跳板链路与认证凭据"
+          >
+            {testing ? <Loader2 size={13} className="spin" /> : <PlugZap size={13} color="#38bdf8" />}
+            {testing ? '测试中...' : '测试连接'}
+          </button>
           <button type="button" className="btn" onClick={closeSessionModal}>
             取消
           </button>
-          <button type="submit" className="btn" disabled={saving}>
+          <button type="submit" className="btn" disabled={saving || testing}>
             仅保存
           </button>
           <button
             type="button"
             className="btn btn-primary"
-            disabled={saving}
+            disabled={saving || testing}
             onClick={() => void handleSave(true)}
           >
             保存并连接

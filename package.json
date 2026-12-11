@@ -18,6 +18,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "pack:win": "npm run build && electron-builder --win",
+    "pack:win-local": "npm run build && electron-builder --win --config.win.signAndEditExecutable=false",
     "pack:win-portable": "npm run build && electron-builder --win portable",
     "pack:linux": "npm run build && electron-builder --linux dir"
   },

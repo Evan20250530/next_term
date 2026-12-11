@@ -8,10 +8,14 @@ import type {
   HostKeyMismatchInfo,
   JumpHostConfig,
   JumpHostInput,
+  ProxyConfig,
   ServerMetrics,
   SessionConfig,
   SessionInput,
+  SessionProxyMode,
   SftpEntry,
+  SnippetInput,
+  SnippetItem,
   TransferItem,
 } from '../../shared/types';
 import { terminalBus } from '../lib/terminalBus';
@@ -26,11 +30,18 @@ export interface TerminalTab {
   authType: AuthType;
   privateKeyPath?: string;
   keepaliveInterval: number;
+  monitorEnabled: boolean;
   defaultRemoteDir?: string;
   jumpHosts: JumpHostInput[];
+  jumpHostsEnabled: boolean;
+  proxyMode: SessionProxyMode;
+  proxy?: ProxyConfig;
   color?: string;
   status: ConnectionStatus;
   statusMessage?: string;
+  reconnectAttempt?: number;
+  reconnectMaxAttempts?: number;
+  reconnectNextAt?: number;
 }
 
 export interface MetricPoint {
@@ -68,17 +79,35 @@ export interface HostKeyPromptState {
   request: ConnectRequest;
 }
 
+interface RemoteEditorState {
+  open: boolean;
+  tabId?: string;
+  remotePath?: string;
+  fileName?: string;
+}
+
 interface AppState {
   sessions: SessionConfig[];
+  snippets: SnippetItem[];
   settings: AppSettings;
   appVersion: string;
   tabs: TerminalTab[];
   activeTabId: string; // 'home' or tab.id
   sidebarVisible: boolean;
-  sidebarTab: 'sessions' | 'sftp';
+  sidebarTab: 'sessions' | 'sftp' | 'snippets';
   sidebarWidth: number;
   monitorVisible: boolean;
   monitorPaused: boolean;
+  broadcastMode: boolean;
+  settingsModalOpen: boolean;
+  settingsModalTab: 'appearance' | 'network' | 'behavior' | 'security';
+  commandPaletteOpen: boolean;
+  mobaImportModalOpen: boolean;
+  clearSessionsConfirmOpen: boolean;
+  appCloseConfirmOpen: boolean;
+  closeTabsConfirm: { mode: 'other'; keepTabId: string } | { mode: 'all' } | null;
+  remoteEditor: RemoteEditorState;
+  closingTabId: string | null;
   metricsByTab: Record<string, ServerMetrics>;
   historyByTab: Record<string, MetricPoint[]>;
   sftpByTab: Record<string, SftpTabState>;
@@ -93,18 +122,37 @@ interface AppState {
   refreshSessions: () => Promise<void>;
   saveSession: (input: SessionInput) => Promise<SessionConfig>;
   deleteSession: (id: string) => Promise<void>;
+  clearAllSessions: () => Promise<void>;
+  setAllJumpHostsEnabled: (enabled: boolean) => Promise<void>;
   duplicateSession: (id: string) => Promise<void>;
   exportSessions: () => Promise<void>;
   importSessions: () => Promise<void>;
+  importSshConfig: () => Promise<void>;
+  refreshSnippets: () => Promise<void>;
+  saveSnippet: (input: SnippetInput) => Promise<SnippetItem>;
+  deleteSnippet: (id: string) => Promise<void>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
 
   setActiveTab: (id: string) => void;
   reorderTabs: (fromId: string, toId: string) => void;
   setSidebarVisible: (visible: boolean) => void;
-  setSidebarTab: (tab: 'sessions' | 'sftp') => void;
+  setSidebarTab: (tab: 'sessions' | 'sftp' | 'snippets') => void;
   setSidebarWidth: (width: number) => void;
   setMonitorVisible: (visible: boolean) => void;
   setMonitorPaused: (paused: boolean) => void;
+  setTabMonitorEnabled: (tabId: string, enabled: boolean) => void;
+  setBroadcastMode: (enabled: boolean) => void;
+  setSettingsModalOpen: (open: boolean, tab?: 'appearance' | 'network' | 'behavior' | 'security') => void;
+  setCommandPaletteOpen: (open: boolean) => void;
+  setMobaImportModalOpen: (open: boolean) => void;
+  setClearSessionsConfirmOpen: (open: boolean) => void;
+  setAppCloseConfirmOpen: (open: boolean) => void;
+  requestCloseOtherTabs: (keepTabId: string) => void;
+  requestCloseAllTabs: () => void;
+  cancelCloseTabsConfirm: () => void;
+  openRemoteEditor: (tabId: string, remotePath: string, fileName: string) => void;
+  closeRemoteEditor: () => void;
+  sendCommandToTerminal: (command: string, autoExecute: boolean, forceBroadcast?: boolean) => void;
 
   openSessionModal: (
     editing?: SessionConfig,
@@ -133,10 +181,22 @@ interface AppState {
   runConnect: (req: ConnectRequest) => Promise<void>;
   reconnectTab: (tabId: string) => Promise<void>;
   duplicateTab: (tabId: string) => Promise<void>;
+  requestCloseTab: (tabId: string) => void;
+  cancelCloseTab: () => void;
   closeTab: (tabId: string) => Promise<void>;
   closeOtherTabs: (keepTabId: string) => Promise<void>;
+  closeAllTabs: () => Promise<void>;
 
-  handleSshStatus: (tabId: string, status: ConnectionStatus, message?: string) => void;
+  handleSshStatus: (
+    tabId: string,
+    status: ConnectionStatus,
+    message?: string,
+    meta?: {
+      reconnectAttempt?: number;
+      reconnectMaxAttempts?: number;
+      reconnectNextAt?: number;
+    },
+  ) => void;
   handleMetricUpdate: (metrics: ServerMetrics) => void;
   handleTransferUpdate: (item: TransferItem) => void;
   clearCompletedTransfers: () => void;
@@ -153,13 +213,24 @@ const refreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 const DEFAULT_SETTINGS: AppSettings = {
   terminalFontSize: 14,
+  terminalFontFamily: 'Cascadia Mono',
+  terminalLineHeight: 1.12,
+  terminalTheme: 'nextterm-dark',
+  cursorStyle: 'block',
+  cursorBlink: false,
+  scrollback: 10000,
   monitorIntervalMs: 2000,
   monitorExpanded: false,
   showHiddenFiles: false,
   rightClickPaste: false,
   copyOnSelect: true,
   followTerminalDir: true,
+  confirmBeforeClose: true,
+  autoReconnect: true,
+  compactSessionList: true,
+  globalProxy: { type: 'none', host: '127.0.0.1', port: 7890 },
   uiScale: 1,
+  sidebarWidth: 304,
 };
 
 function makeId(): string {
@@ -184,6 +255,7 @@ function jumpConfigToInput(list: JumpHostConfig[] | undefined): JumpHostInput[] 
 
 export const useAppStore = create<AppState>((set, get) => ({
   sessions: [],
+  snippets: [],
   settings: DEFAULT_SETTINGS,
   appVersion: '0.1.0',
   tabs: [],
@@ -193,6 +265,16 @@ export const useAppStore = create<AppState>((set, get) => ({
   sidebarWidth: 304,
   monitorVisible: true,
   monitorPaused: false,
+  broadcastMode: false,
+  settingsModalOpen: false,
+  settingsModalTab: 'appearance',
+  commandPaletteOpen: false,
+  mobaImportModalOpen: false,
+  clearSessionsConfirmOpen: false,
+  appCloseConfirmOpen: false,
+  closeTabsConfirm: null,
+  remoteEditor: { open: false },
+  closingTabId: null,
   metricsByTab: {},
   historyByTab: {},
   sftpByTab: {},
@@ -203,14 +285,21 @@ export const useAppStore = create<AppState>((set, get) => ({
   hostKeyPrompt: null,
 
   init: async () => {
-    const [sessions, settings, version] = await Promise.all([
+    const [sessions, snippets, settings, version] = await Promise.all([
       window.nextTerm.listSessions(),
+      window.nextTerm.listSnippets(),
       window.nextTerm.getSettings(),
       window.nextTerm.getAppVersion(),
     ]);
     const merged = { ...DEFAULT_SETTINGS, ...settings };
     window.nextTerm.setZoomFactor(merged.uiScale);
-    set({ sessions, settings: merged, appVersion: version });
+    set({
+      sessions,
+      snippets,
+      settings: merged,
+      sidebarWidth: merged.sidebarWidth || 304,
+      appVersion: version,
+    });
   },
 
   refreshSessions: async () => {
@@ -230,6 +319,33 @@ export const useAppStore = create<AppState>((set, get) => ({
     await window.nextTerm.deleteSession(id);
     await get().refreshSessions();
     if (target) get().addToast('info', `已删除会话 "${target.name}"`);
+  },
+
+  clearAllSessions: async () => {
+    const removed = await window.nextTerm.clearAllSessions();
+    await get().refreshSessions();
+    set({ clearSessionsConfirmOpen: false });
+    if (removed > 0) {
+      get().addToast('info', `已清空全部 ${removed} 个保存的会话`);
+    }
+  },
+
+  setAllJumpHostsEnabled: async (enabled) => {
+    const count = await window.nextTerm.setAllJumpHostsEnabled(enabled);
+    await get().refreshSessions();
+    if (count > 0) {
+      get().addToast(
+        'success',
+        enabled
+          ? `已为 ${count} 个会话恢复启用 SSH 跳板机`
+          : `已为 ${count} 个会话绕过 SSH 跳板机（原跳板配置已保留，随时可恢复）`,
+      );
+    } else {
+      get().addToast(
+        'info',
+        enabled ? '所有带跳板机的会话已处于启用状态' : '所有会话已处于绕过跳板机状态',
+      );
+    }
   },
 
   duplicateSession: async (id) => {
@@ -255,6 +371,50 @@ export const useAppStore = create<AppState>((set, get) => ({
       get().addToast('success', `成功导入 ${res.imported ?? 0} 个会话`);
     } else {
       get().addToast('error', `导入失败: ${res.error || '文件格式错误'}`);
+    }
+  },
+
+  importSshConfig: async () => {
+    const res = await window.nextTerm.importSshConfig();
+    if (!res.ok) {
+      get().addToast('error', res.error || '未找到 ~/.ssh/config 文件');
+      return;
+    }
+    await get().refreshSessions();
+    const imported = res.imported ?? 0;
+    const skipped = res.skipped ?? 0;
+    if (imported > 0) {
+      get().addToast(
+        'success',
+        `已从 ~/.ssh/config 导入 ${imported} 个会话${skipped > 0 ? `（跳过 ${skipped} 个重复项）` : ''}`,
+      );
+    } else {
+      get().addToast(
+        'info',
+        skipped > 0
+          ? `~/.ssh/config 中的 ${skipped} 个会话已存在，无需重复导入`
+          : '~/.ssh/config 中未解析到可用的 Host 配置',
+      );
+    }
+  },
+
+  refreshSnippets: async () => {
+    const snippets = await window.nextTerm.listSnippets();
+    set({ snippets });
+  },
+
+  saveSnippet: async (input) => {
+    const saved = await window.nextTerm.saveSnippet(input);
+    await get().refreshSnippets();
+    get().addToast('success', `快捷命令 "${saved.name}" 已保存`);
+    return saved;
+  },
+
+  deleteSnippet: async (id) => {
+    const ok = await window.nextTerm.deleteSnippet(id);
+    if (ok) {
+      await get().refreshSnippets();
+      get().addToast('info', '已删除快捷命令');
     }
   },
 
@@ -287,6 +447,54 @@ export const useAppStore = create<AppState>((set, get) => ({
   setSidebarWidth: (width) => set({ sidebarWidth: Math.max(230, Math.min(560, width)) }),
   setMonitorVisible: (visible) => set({ monitorVisible: visible }),
   setMonitorPaused: (paused) => set({ monitorPaused: paused }),
+  setTabMonitorEnabled: (tabId, enabled) =>
+    set((state) => ({
+      tabs: state.tabs.map((t) => (t.id === tabId ? { ...t, monitorEnabled: enabled } : t)),
+    })),
+  setBroadcastMode: (enabled) => {
+    set({ broadcastMode: enabled });
+    get().addToast(
+      'info',
+      enabled
+        ? '已开启多标签同步广播模式：键盘输入将同步发送到全部已连接终端'
+        : '已关闭多标签同步广播模式',
+    );
+  },
+  setSettingsModalOpen: (open, tab) =>
+    set((state) => ({
+      settingsModalOpen: open,
+      settingsModalTab: tab ?? state.settingsModalTab,
+    })),
+  setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
+  setMobaImportModalOpen: (open) => set({ mobaImportModalOpen: open }),
+  setClearSessionsConfirmOpen: (open) => set({ clearSessionsConfirmOpen: open }),
+  setAppCloseConfirmOpen: (open) => set({ appCloseConfirmOpen: open }),
+  cancelCloseTabsConfirm: () => set({ closeTabsConfirm: null }),
+  openRemoteEditor: (tabId, remotePath, fileName) =>
+    set({ remoteEditor: { open: true, tabId, remotePath, fileName } }),
+  closeRemoteEditor: () => set({ remoteEditor: { open: false } }),
+  sendCommandToTerminal: (command, autoExecute, forceBroadcast = false) => {
+    const state = get();
+    const payload = autoExecute ? `${command}\r` : command;
+    const connectedTabs = state.tabs.filter((t) => t.status === 'connected');
+    if (forceBroadcast || state.broadcastMode) {
+      if (connectedTabs.length === 0) {
+        state.addToast('error', '当前没有已连接的 SSH 终端');
+        return;
+      }
+      for (const t of connectedTabs) {
+        window.nextTerm.sshWrite(t.id, payload);
+      }
+      state.addToast('info', `已向 ${connectedTabs.length} 台服务器发送命令`);
+      return;
+    }
+    const active = state.tabs.find((t) => t.id === state.activeTabId);
+    if (!active || active.status !== 'connected') {
+      state.addToast('error', '请先切换到已连接的 SSH 终端标签');
+      return;
+    }
+    window.nextTerm.sshWrite(active.id, payload);
+  },
 
   openSessionModal: (editing, defaultGroup, initialSection) =>
     set({ sessionModal: { open: true, editing, defaultGroup, initialSection } }),
@@ -297,6 +505,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   connectSession: async (session) => {
     const tabId = makeId();
     const jumpInputs = jumpConfigToInput(session.jumpHosts);
+    const jumpsEnabled = session.jumpHostsEnabled ?? true;
+    const activeJumps = jumpsEnabled ? jumpInputs : [];
     const tab: TerminalTab = {
       id: tabId,
       title: session.name,
@@ -307,12 +517,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       authType: session.authType,
       privateKeyPath: session.privateKeyPath,
       keepaliveInterval: session.keepaliveInterval || 15000,
+      monitorEnabled: session.monitorEnabled ?? true,
       defaultRemoteDir: session.defaultRemoteDir,
-      jumpHosts: jumpInputs,
+      jumpHosts: activeJumps,
+      jumpHostsEnabled: jumpsEnabled,
+      proxyMode: session.proxyMode ?? 'global',
+      proxy: session.proxy,
       color: session.color,
       status: 'connecting',
       statusMessage:
-        jumpInputs.length > 0
+        activeJumps.length > 0
           ? `正在通过跳板机连接 ${session.username}@${session.host}:${session.port}...`
           : `正在连接 ${session.username}@${session.host}:${session.port}...`,
     };
@@ -331,6 +545,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       authType: session.authType,
       privateKeyPath: session.privateKeyPath,
       jumpHosts: jumpInputs,
+      jumpHostsEnabled: jumpsEnabled,
+      proxyMode: session.proxyMode ?? 'global',
+      proxy: session.proxy,
       keepaliveInterval: session.keepaliveInterval || 15000,
       cols: 120,
       rows: 32,
@@ -371,7 +588,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       authType: params.authType,
       privateKeyPath: params.privateKeyPath?.trim() || undefined,
       keepaliveInterval: 15000,
+      monitorEnabled: savedSession?.monitorEnabled ?? true,
       jumpHosts: jumpInputs,
+      jumpHostsEnabled: true,
+      proxyMode: 'global',
       color: savedSession?.color,
       status: 'connecting',
       statusMessage:
@@ -484,6 +704,21 @@ export const useAppStore = create<AppState>((set, get) => ({
     const latestSession = tab.sessionId
       ? get().sessions.find((s) => s.id === tab.sessionId)
       : undefined;
+    const jumpsEnabled = latestSession ? latestSession.jumpHostsEnabled : tab.jumpHostsEnabled;
+    const rawJumps = latestSession ? jumpConfigToInput(latestSession.jumpHosts) : tab.jumpHosts;
+    set((state) => ({
+      tabs: state.tabs.map((t) =>
+        t.id === tabId
+          ? {
+              ...t,
+              jumpHosts: jumpsEnabled ? rawJumps : [],
+              jumpHostsEnabled: jumpsEnabled,
+              proxyMode: latestSession?.proxyMode ?? tab.proxyMode,
+              proxy: latestSession?.proxy ?? tab.proxy,
+            }
+          : t,
+      ),
+    }));
     const req: ConnectRequest = {
       tabId: tab.id,
       sessionId: tab.sessionId,
@@ -492,7 +727,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       username: latestSession?.username ?? tab.username,
       authType: latestSession?.authType ?? tab.authType,
       privateKeyPath: latestSession?.privateKeyPath ?? tab.privateKeyPath,
-      jumpHosts: latestSession ? jumpConfigToInput(latestSession.jumpHosts) : tab.jumpHosts,
+      jumpHosts: rawJumps,
+      jumpHostsEnabled: jumpsEnabled,
+      proxyMode: latestSession?.proxyMode ?? tab.proxyMode,
+      proxy: latestSession?.proxy ?? tab.proxy,
       keepaliveInterval: latestSession?.keepaliveInterval ?? tab.keepaliveInterval,
       cols: 120,
       rows: 32,
@@ -521,7 +759,51 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
   },
 
+  requestCloseTab: (tabId) => {
+    const state = get();
+    const tab = state.tabs.find((t) => t.id === tabId);
+    if (!tab) return;
+    if (
+      state.settings.confirmBeforeClose &&
+      (tab.status === 'connected' || tab.status === 'connecting' || tab.status === 'reconnecting')
+    ) {
+      set({ closingTabId: tabId });
+      return;
+    }
+    void state.closeTab(tabId);
+  },
+
+  requestCloseOtherTabs: (keepTabId) => {
+    const state = get();
+    const targets = state.tabs.filter((t) => t.id !== keepTabId);
+    if (targets.length === 0) return;
+    const hasActive = targets.some(
+      (t) => t.status === 'connected' || t.status === 'connecting' || t.status === 'reconnecting',
+    );
+    if (state.settings.confirmBeforeClose && hasActive) {
+      set({ closeTabsConfirm: { mode: 'other', keepTabId } });
+      return;
+    }
+    void state.closeOtherTabs(keepTabId);
+  },
+
+  requestCloseAllTabs: () => {
+    const state = get();
+    if (state.tabs.length === 0) return;
+    const hasActive = state.tabs.some(
+      (t) => t.status === 'connected' || t.status === 'connecting' || t.status === 'reconnecting',
+    );
+    if (state.settings.confirmBeforeClose && hasActive) {
+      set({ closeTabsConfirm: { mode: 'all' } });
+      return;
+    }
+    void state.closeAllTabs();
+  },
+
+  cancelCloseTab: () => set({ closingTabId: null }),
+
   closeTab: async (tabId) => {
+    set((state) => (state.closingTabId === tabId ? { closingTabId: null } : state));
     await window.nextTerm.sshDisconnect(tabId);
     terminalBus.clear(tabId);
 
@@ -555,6 +837,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   closeOtherTabs: async (keepTabId) => {
+    set({ closeTabsConfirm: null });
     const toClose = get()
       .tabs.filter((t) => t.id !== keepTabId)
       .map((t) => t.id);
@@ -564,7 +847,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ activeTabId: keepTabId });
   },
 
-  handleSshStatus: (tabId, status, message) => {
+  closeAllTabs: async () => {
+    set({ closeTabsConfirm: null });
+    const ids = get().tabs.map((t) => t.id);
+    for (const id of ids) {
+      await get().closeTab(id);
+    }
+    set({ activeTabId: 'home' });
+  },
+
+  handleSshStatus: (tabId, status, message, meta) => {
     set((state) => ({
       tabs: state.tabs.map((t) =>
         t.id === tabId
@@ -572,6 +864,10 @@ export const useAppStore = create<AppState>((set, get) => ({
               ...t,
               status,
               statusMessage: message ?? (status === 'connected' ? '已连接' : t.statusMessage),
+              reconnectAttempt: status === 'reconnecting' ? meta?.reconnectAttempt : undefined,
+              reconnectMaxAttempts:
+                status === 'reconnecting' ? meta?.reconnectMaxAttempts : undefined,
+              reconnectNextAt: status === 'reconnecting' ? meta?.reconnectNextAt : undefined,
             }
           : t,
       ),
@@ -580,8 +876,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (status === 'connected') {
       const state = get();
       const tab = state.tabs.find((t) => t.id === tabId);
-      if (state.activeTabId === tabId && state.sidebarTab === 'sftp' && !state.sftpByTab[tabId]?.initialized) {
-        void get().sftpNavigate(tabId, tab?.defaultRemoteDir || '~');
+      const existingSftp = state.sftpByTab[tabId];
+      if (state.activeTabId === tabId && state.sidebarTab === 'sftp') {
+        if (!existingSftp?.initialized) {
+          void get().sftpNavigate(tabId, tab?.defaultRemoteDir || '~');
+        } else {
+          void get().sftpRefresh(tabId);
+        }
       }
     }
   },

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Clock, FolderKey, GitFork, Plus, Server, Zap } from 'lucide-react';
+import { Clock, Edit3, FileCode2, FileUp, FolderKey, GitFork, Keyboard, Plus, Server, Trash2, Zap } from 'lucide-react';
 import { formatDateTime } from '../../shared/format';
 import type { AuthType, JumpHostInput } from '../../shared/types';
 import { useAppStore } from '../store/useAppStore';
@@ -9,6 +9,9 @@ export const HomeView: React.FC = () => {
   const quickConnect = useAppStore((s) => s.quickConnect);
   const connectSession = useAppStore((s) => s.connectSession);
   const openSessionModal = useAppStore((s) => s.openSessionModal);
+  const importSshConfig = useAppStore((s) => s.importSshConfig);
+  const setMobaImportModalOpen = useAppStore((s) => s.setMobaImportModalOpen);
+  const setClearSessionsConfirmOpen = useAppStore((s) => s.setClearSessionsConfirmOpen);
 
   const [host, setHost] = useState('');
   const [port, setPort] = useState('22');
@@ -36,8 +39,7 @@ export const HomeView: React.FC = () => {
   const recentSessions = useMemo(() => {
     return sessions
       .slice()
-      .sort((a, b) => (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0) || b.updatedAt - a.updatedAt)
-      .slice(0, 12);
+      .sort((a, b) => (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0) || a.name.localeCompare(b.name));
   }, [sessions]);
 
   const handleHostChange = (val: string) => {
@@ -161,12 +163,30 @@ export const HomeView: React.FC = () => {
         <div className="home-hero">
           <div>
             <h1>欢迎使用 NextTerm</h1>
-            <p>轻量级 SSH 终端 · 多标签与跳板机管理 · 实时服务器监控 · SFTP 文件传输</p>
+            <p>轻量级 SSH 终端 · 多标签与跳板机管理 · 实时服务器监控 · SFTP 在线编辑与传输</p>
           </div>
-          <button className="btn btn-primary" onClick={() => openSessionModal()}>
-            <Plus size={14} />
-            新建保存会话
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              className="btn"
+              onClick={() => setMobaImportModalOpen(true)}
+              title="直接读取本机 MobaXterm.ini 或选择导出的 .mxtsessions 文件批量导入"
+            >
+              <FileUp size={14} color="#4ade80" />
+              导入 MobaXterm
+            </button>
+            <button
+              className="btn"
+              onClick={() => void importSshConfig()}
+              title="自动解析并导入本机 ~/.ssh/config 中配置的服务器与跳板机"
+            >
+              <FileCode2 size={14} color="#38bdf8" />
+              导入 ~/.ssh/config
+            </button>
+            <button className="btn btn-primary" onClick={() => openSessionModal()}>
+              <Plus size={14} />
+              新建保存会话
+            </button>
+          </div>
         </div>
 
         <form className="card" onSubmit={(e) => void handleSubmit(e)}>
@@ -427,10 +447,24 @@ export const HomeView: React.FC = () => {
         </form>
 
         <div className="card">
-          <h2 className="card-title">
-            <Server size={15} color="#34d399" />
-            已保存会话 ({sessions.length})
-          </h2>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14, gap: 10 }}>
+            <h2 className="card-title" style={{ margin: 0 }}>
+              <Server size={15} color="#34d399" />
+              已保存会话 ({sessions.length})
+            </h2>
+            {sessions.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-danger"
+                style={{ height: 24, padding: '0 8px', fontSize: 11.5 }}
+                onClick={() => setClearSessionsConfirmOpen(true)}
+                title="一键删除全部已保存的会话"
+              >
+                <Trash2 size={12} />
+                清空全部
+              </button>
+            )}
+          </div>
 
           {recentSessions.length === 0 ? (
             <div style={{ color: 'var(--text-3)', fontSize: 12.5, padding: '8px 0' }}>
@@ -450,7 +484,7 @@ export const HomeView: React.FC = () => {
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
                       {s.name}
                     </span>
-                    {s.jumpHosts.length > 0 && (
+                    {s.jumpHosts.length > 0 && s.jumpHostsEnabled && (
                       <span
                         className="jump-pill"
                         title={`经由跳板机: ${s.jumpHosts.map((j) => j.label || j.host).join(' → ')}`}
@@ -459,6 +493,18 @@ export const HomeView: React.FC = () => {
                         {s.jumpHosts.length}跳
                       </span>
                     )}
+                    <button
+                      type="button"
+                      className="icon-btn session-card-edit"
+                      style={{ width: 22, height: 22 }}
+                      title="编辑会话配置"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openSessionModal(s);
+                      }}
+                    >
+                      <Edit3 size={12} />
+                    </button>
                   </div>
                   <div className="session-card-host">
                     {s.username}@{s.host}:{s.port}
@@ -474,6 +520,22 @@ export const HomeView: React.FC = () => {
               ))}
             </div>
           )}
+        </div>
+
+        {/* Helpful Keyboard Shortcuts Strip */}
+        <div className="shortcuts-strip">
+          <span className="shortcuts-strip-title">
+            <Keyboard size={13} color="#60a5fa" />
+            常用快捷键
+          </span>
+          <div className="shortcuts-items">
+            <span><kbd className="kbd-chip">Ctrl+K</kbd> 命令面板</span>
+            <span><kbd className="kbd-chip">Ctrl+,</kbd> 主题与设置</span>
+            <span><kbd className="kbd-chip">Ctrl+Shift+F</kbd> 终端查找</span>
+            <span><kbd className="kbd-chip">Ctrl+Tab</kbd> 切换标签</span>
+            <span><kbd className="kbd-chip">Ctrl+滚轮</kbd> 调整终端字号</span>
+            <span><kbd className="kbd-chip">Ctrl+= / - / 0</kbd> 界面缩放</span>
+          </div>
         </div>
       </div>
     </div>

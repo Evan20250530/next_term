@@ -5,6 +5,7 @@ import {
   ChevronUp,
   Cpu,
   HardDrive,
+  ListTree,
   MemoryStick,
   Network,
   Pause,
@@ -24,6 +25,7 @@ export const MonitorBar: React.FC = () => {
   const monitorVisible = useAppStore((s) => s.monitorVisible);
   const monitorPaused = useAppStore((s) => s.monitorPaused);
   const setMonitorPaused = useAppStore((s) => s.setMonitorPaused);
+  const setTabMonitorEnabled = useAppStore((s) => s.setTabMonitorEnabled);
   const settings = useAppStore((s) => s.settings);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const activeTabId = useAppStore((s) => s.activeTabId);
@@ -35,6 +37,7 @@ export const MonitorBar: React.FC = () => {
 
   const activeTab = tabs.find((t) => t.id === activeTabId);
   const isConnected = activeTab?.status === 'connected';
+  const tabMonitorEnabled = activeTab?.monitorEnabled ?? true;
   const metrics = activeTab ? metricsByTab[activeTab.id] : undefined;
   const history = activeTab ? historyByTab[activeTab.id] ?? [] : [];
   const expanded = settings.monitorExpanded;
@@ -46,11 +49,12 @@ export const MonitorBar: React.FC = () => {
   const cpuSeries = history.map((h) => h.cpu);
   const memSeries = history.map((h) => h.mem);
   const netSeries = history.map((h) => h.rx + h.tx);
+  const topProcs = metrics?.topProcesses ?? [];
 
   return (
     <section className="monitor-bar" aria-label="远程服务器实时监控">
-      {/* Expandable Detail Dashboard (above compact bar, like MobaXterm bottom drawer) */}
-      {expanded && isConnected && metrics?.supported && (
+      {/* Expandable Detail Dashboard */}
+      {expanded && isConnected && tabMonitorEnabled && metrics?.supported && (
         <div className="monitor-details">
           {/* CPU Card */}
           <div className="monitor-card">
@@ -67,7 +71,7 @@ export const MonitorBar: React.FC = () => {
               <span className="monitor-card-val" style={{ color: usageColor(metrics.cpuPercent) }}>
                 {metrics.cpuPercent.toFixed(1)}%
               </span>
-              <Sparkline values={cpuSeries} max={100} width={110} height={30} color="#60a5fa" />
+              <Sparkline values={cpuSeries} max={100} width={104} height={28} color="#60a5fa" />
             </div>
             <div className="monitor-kv-list">
               <div className="monitor-kv-row">
@@ -89,7 +93,7 @@ export const MonitorBar: React.FC = () => {
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
                       whiteSpace: 'nowrap',
-                      maxWidth: 150,
+                      maxWidth: 145,
                     }}
                     title={metrics.osInfo}
                   >
@@ -116,7 +120,7 @@ export const MonitorBar: React.FC = () => {
               >
                 {metrics.memUsedPercent.toFixed(1)}%
               </span>
-              <Sparkline values={memSeries} max={100} width={110} height={30} color="#a78bfa" />
+              <Sparkline values={memSeries} max={100} width={104} height={28} color="#a78bfa" />
             </div>
             <div className="monitor-kv-list">
               <div className="monitor-kv-row">
@@ -157,7 +161,7 @@ export const MonitorBar: React.FC = () => {
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
                           whiteSpace: 'nowrap',
-                          maxWidth: 105,
+                          maxWidth: 96,
                         }}
                       >
                         {d.mount}
@@ -188,7 +192,9 @@ export const MonitorBar: React.FC = () => {
                 <Network size={13} color="#38bdf8" />
                 网络流量
               </span>
-              <span style={{ color: 'var(--text-3)' }}>实时速率</span>
+              <span style={{ color: 'var(--text-3)' }}>
+                {metrics.rttMs !== undefined ? `RTT ${metrics.rttMs}ms` : '实时速率'}
+              </span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
@@ -199,7 +205,7 @@ export const MonitorBar: React.FC = () => {
                   ↑ {formatSpeed(metrics.netTxBytesPerSec)}
                 </span>
               </div>
-              <Sparkline values={netSeries} width={100} height={30} color="#38bdf8" />
+              <Sparkline values={netSeries} width={96} height={28} color="#38bdf8" />
             </div>
             <div className="monitor-kv-list">
               {metrics.netInterfaces.slice(0, 3).map((nic) => (
@@ -212,6 +218,41 @@ export const MonitorBar: React.FC = () => {
               ))}
             </div>
           </div>
+
+          {/* Top Processes Card */}
+          {topProcs.length > 0 && (
+            <div className="monitor-card">
+              <div className="monitor-card-head">
+                <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <ListTree size={13} color="#34d399" />
+                  Top 进程
+                </span>
+                <span style={{ color: 'var(--text-3)' }}>CPU / MEM</span>
+              </div>
+              <div className="monitor-kv-list">
+                {topProcs.map((proc) => (
+                  <div key={proc.pid} className="monitor-kv-row" title={`PID ${proc.pid} · ${proc.command}`}>
+                    <span
+                      style={{
+                        color: 'var(--text-1)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        maxWidth: 112,
+                      }}
+                    >
+                      {proc.command}
+                    </span>
+                    <span style={{ whiteSpace: 'nowrap' }}>
+                      <span style={{ color: usageColor(proc.cpuPercent) }}>{proc.cpuPercent.toFixed(1)}%</span>
+                      <span style={{ color: 'var(--text-3)', margin: '0 4px' }}>/</span>
+                      <span>{proc.memPercent.toFixed(1)}%</span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -225,7 +266,10 @@ export const MonitorBar: React.FC = () => {
               : '远程服务器性能监控工具栏'
           }
         >
-          <Activity size={14} color={isConnected && !monitorPaused ? '#22c55e' : '#64748b'} />
+          <Activity
+            size={14}
+            color={isConnected && tabMonitorEnabled && !monitorPaused ? '#22c55e' : '#64748b'}
+          />
           <span>{metrics?.hostname || 'Tools 监控'}</span>
         </div>
 
@@ -233,8 +277,21 @@ export const MonitorBar: React.FC = () => {
 
         {!activeTab || !isConnected ? (
           <span style={{ color: 'var(--text-3)', fontSize: 12 }}>
-            连接 Linux 服务器后将在此实时显示 CPU、内存、磁盘与网速
+            连接 Linux 服务器后将在此实时显示 CPU、内存、磁盘、网速与 Top 进程
           </span>
+        ) : !tabMonitorEnabled ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ color: 'var(--text-3)', fontSize: 12 }}>
+              该会话已关闭自动性能监控
+            </span>
+            <button
+              className="btn"
+              style={{ height: 22, padding: '0 8px', fontSize: 11 }}
+              onClick={() => setTabMonitorEnabled(activeTab.id, true)}
+            >
+              立即开启
+            </button>
+          </div>
         ) : !metrics ? (
           <span style={{ color: 'var(--text-3)', fontSize: 12 }}>正在采集服务器性能数据...</span>
         ) : !metrics.supported ? (
@@ -358,6 +415,7 @@ export const MonitorBar: React.FC = () => {
           <button
             className="icon-btn"
             style={{ width: 24, height: 24 }}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => setMonitorPaused(!monitorPaused)}
             title={monitorPaused ? '恢复性能监控' : '暂停性能监控'}
           >
@@ -367,6 +425,7 @@ export const MonitorBar: React.FC = () => {
           <button
             className="icon-btn"
             style={{ width: 24, height: 24 }}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={toggleExpand}
             title={expanded ? '收起详细监控面板' : '展开详细监控面板'}
           >

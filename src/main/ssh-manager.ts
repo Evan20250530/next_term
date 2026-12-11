@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import type net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import type { Duplex } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { Client, type ClientChannel, type ConnectConfig, type SFTPWrapper } from 'ssh2';
 import type {
   AuthPromptTarget,
@@ -10,13 +14,19 @@ import type {
   ConnectionStatus,
   HostKeyMismatchInfo,
   JumpHostInput,
+  ProxyConfig,
   SshDataEvent,
   SshStatusEvent,
+  TestConnectionResult,
 } from '../shared/types';
+import { openProxySocket } from './proxy-tunnel';
 import type { SessionStore } from './session-store';
 
 interface ActiveConnection {
   tabId: string;
+  lastReq: ConnectRequest;
+  /** Optional local SOCKS5/HTTP proxy socket backing the first hop */
+  proxySocket: net.Socket | null;
   /** All clients along the route: [jump0, jump1, ..., targetClient] */
   chainClients: Client[];
   client: Client | null;
@@ -24,8 +34,26 @@ interface ActiveConnection {
   sftp: SFTPWrapper | null;
   sftpPromise: Promise<SFTPWrapper> | null;
   status: ConnectionStatus;
+  wasConnected: boolean;
+  shellExitedNormally: boolean;
   closedByUser: boolean;
 }
+
+interface ReconnectState {
+  req: ConnectRequest;
+  attempt: number;
+  maxAttempts: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  inFlight: boolean;
+  cancelled: boolean;
+  lastReason: string;
+}
+
+export interface SshManagerOptions {
+  reconnectDelaysMs?: number[];
+}
+
+const DEFAULT_RECONNECT_DELAYS_MS = [1000, 2000, 3000, 5000, 5000, 8000, 10000, 10000, 10000, 10000];
 
 interface ResolvedHop {
   hopIndex: number; // 0..N-1 for jumps, -1 for final target
@@ -44,6 +72,15 @@ interface ResolvedHop {
 export interface SshManagerCallbacks {
   onData: (event: SshDataEvent) => void;
   onStatus: (event: SshStatusEvent) => void;
+}
+
+function expandHomePath(filePath: string): string {
+  const trimmed = filePath.trim();
+  if (trimmed === '~') return os.homedir();
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
 }
 
 function isEncryptedPrivateKey(keyText: string): boolean {
@@ -73,12 +110,22 @@ function isEncryptedPrivateKey(keyText: string): boolean {
 
 export class SshManager {
   private readonly connections = new Map<string, ActiveConnection>();
+  private readonly reconnectStates = new Map<string, ReconnectState>();
   private readonly sessionStore: SessionStore;
   private readonly callbacks: SshManagerCallbacks;
+  private readonly reconnectDelaysMs: number[];
 
-  constructor(sessionStore: SessionStore, callbacks: SshManagerCallbacks) {
+  constructor(
+    sessionStore: SessionStore,
+    callbacks: SshManagerCallbacks,
+    options?: SshManagerOptions,
+  ) {
     this.sessionStore = sessionStore;
     this.callbacks = callbacks;
+    this.reconnectDelaysMs =
+      options?.reconnectDelaysMs && options.reconnectDelaysMs.length > 0
+        ? options.reconnectDelaysMs
+        : DEFAULT_RECONNECT_DELAYS_MS;
   }
 
   private emitStatus(
@@ -86,10 +133,229 @@ export class SshManager {
     status: ConnectionStatus,
     message?: string,
     hostKeyMismatch?: HostKeyMismatchInfo,
+    reconnectMeta?: {
+      reconnectAttempt?: number;
+      reconnectMaxAttempts?: number;
+      reconnectNextAt?: number;
+    },
   ): void {
     const conn = this.connections.get(tabId);
     if (conn) conn.status = status;
-    this.callbacks.onStatus({ tabId, status, message, hostKeyMismatch });
+    this.callbacks.onStatus({
+      tabId,
+      status,
+      message,
+      hostKeyMismatch,
+      ...reconnectMeta,
+    });
+  }
+
+  private clearReconnectState(tabId: string): void {
+    const state = this.reconnectStates.get(tabId);
+    if (!state) return;
+    state.cancelled = true;
+    if (state.timer) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    this.reconnectStates.delete(tabId);
+  }
+
+  cancelReconnect(tabId: string): void {
+    const hadState = this.reconnectStates.has(tabId);
+    this.clearReconnectState(tabId);
+    const active = this.connections.get(tabId);
+    if (active && active.status !== 'connected') {
+      active.closedByUser = true;
+      this.connections.delete(tabId);
+      this.closeChain(active.chainClients, active.proxySocket);
+    }
+    if (hadState || (active && active.status !== 'connected')) {
+      this.emitTermNotice(tabId, '已取消自动重连', '33');
+      this.callbacks.onStatus({
+        tabId,
+        status: 'disconnected',
+        message: '已取消自动重连',
+      });
+    }
+  }
+
+  retryReconnectNow(tabId?: string): void {
+    if (tabId) {
+      const state = this.reconnectStates.get(tabId);
+      if (!state || state.cancelled || state.inFlight) return;
+      if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+      void this.executeReconnectAttempt(tabId, state);
+      return;
+    }
+
+    for (const [id, state] of this.reconnectStates.entries()) {
+      if (state.cancelled || state.inFlight) continue;
+      if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+      void this.executeReconnectAttempt(id, state);
+    }
+  }
+
+  private handleUnexpectedDrop(entry: ActiveConnection, reason: string, isError: boolean): void {
+    if (this.connections.get(entry.tabId) !== entry || entry.closedByUser) return;
+    entry.shell = null;
+    this.connections.delete(entry.tabId);
+    this.closeChain(entry.chainClients, entry.proxySocket);
+
+    const autoReconnectEnabled = this.sessionStore.getSettings().autoReconnect !== false;
+    if (autoReconnectEnabled && entry.wasConnected && !entry.shellExitedNormally) {
+      this.startAutoReconnect(entry.tabId, entry.lastReq, reason);
+      return;
+    }
+
+    if (entry.shellExitedNormally) {
+      this.callbacks.onStatus({
+        tabId: entry.tabId,
+        status: 'disconnected',
+        message: '远端 Shell 会话已退出',
+      });
+      this.emitTermNotice(entry.tabId, '远端 Shell 会话已退出', '33');
+      return;
+    }
+
+    this.callbacks.onStatus({
+      tabId: entry.tabId,
+      status: isError ? 'error' : 'disconnected',
+      message: reason,
+    });
+    this.emitTermNotice(entry.tabId, reason, isError ? '31' : '33');
+  }
+
+  private startAutoReconnect(tabId: string, req: ConnectRequest, reason: string): void {
+    this.clearReconnectState(tabId);
+    const state: ReconnectState = {
+      req: { ...req },
+      attempt: 0,
+      maxAttempts: this.reconnectDelaysMs.length,
+      timer: null,
+      inFlight: false,
+      cancelled: false,
+      lastReason: reason,
+    };
+    this.reconnectStates.set(tabId, state);
+    this.scheduleNextAttempt(tabId, state, reason);
+  }
+
+  private scheduleNextAttempt(tabId: string, state: ReconnectState, reason: string): void {
+    if (state.cancelled || this.reconnectStates.get(tabId) !== state) return;
+
+    if (state.attempt >= state.maxAttempts) {
+      this.reconnectStates.delete(tabId);
+      const finalMsg = `自动重连失败（已尝试 ${state.maxAttempts} 次）: ${reason}`;
+      this.emitTermNotice(tabId, finalMsg, '31');
+      this.callbacks.onStatus({
+        tabId,
+        status: 'disconnected',
+        message: finalMsg,
+      });
+      return;
+    }
+
+    const delayMs = this.reconnectDelaysMs[state.attempt] ?? 10000;
+    const nextAttemptNum = state.attempt + 1;
+    const nextAt = Date.now() + delayMs;
+    const secText = delayMs >= 1000 ? `${Math.round(delayMs / 1000)} 秒` : `${delayMs}ms`;
+
+    this.callbacks.onStatus({
+      tabId,
+      status: 'reconnecting',
+      message: `网络中断 (${reason})，${secText}后自动重连 (${nextAttemptNum}/${state.maxAttempts})`,
+      reconnectAttempt: nextAttemptNum,
+      reconnectMaxAttempts: state.maxAttempts,
+      reconnectNextAt: nextAt,
+    });
+    this.emitTermNotice(
+      tabId,
+      nextAttemptNum === 1
+        ? `检测到网络断开 (${reason})，${secText}后自动重连 (${nextAttemptNum}/${state.maxAttempts})...`
+        : `重连未成功 (${reason})，${secText}后进行第 ${nextAttemptNum}/${state.maxAttempts} 次重试...`,
+      '33',
+    );
+
+    state.timer = setTimeout(() => {
+      state.timer = null;
+      void this.executeReconnectAttempt(tabId, state);
+    }, delayMs);
+  }
+
+  private buildRefreshedReconnectReq(baseReq: ConnectRequest): ConnectRequest {
+    const saved = baseReq.sessionId ? this.sessionStore.getSession(baseReq.sessionId) : null;
+    if (!saved) return { ...baseReq };
+    return {
+      ...baseReq,
+      host: saved.host,
+      port: saved.port,
+      username: saved.username,
+      authType: saved.authType,
+      privateKeyPath: saved.privateKeyPath,
+      keepaliveInterval: saved.keepaliveInterval,
+      jumpHostsEnabled: saved.jumpHostsEnabled,
+      proxyMode: saved.proxyMode,
+      proxy: saved.proxy,
+    };
+  }
+
+  private async executeReconnectAttempt(tabId: string, state: ReconnectState): Promise<void> {
+    if (state.cancelled || state.inFlight || this.reconnectStates.get(tabId) !== state) return;
+    state.inFlight = true;
+    state.attempt += 1;
+    const attemptNum = state.attempt;
+
+    this.callbacks.onStatus({
+      tabId,
+      status: 'reconnecting',
+      message: `正在尝试自动重连 (${attemptNum}/${state.maxAttempts})...`,
+      reconnectAttempt: attemptNum,
+      reconnectMaxAttempts: state.maxAttempts,
+    });
+
+    const effectiveReq = this.buildRefreshedReconnectReq(state.req);
+    const res = await this.connectInternal(effectiveReq, {
+      isAutoReconnect: true,
+      reconnectAttempt: attemptNum,
+      reconnectMaxAttempts: state.maxAttempts,
+    });
+    state.inFlight = false;
+
+    if (state.cancelled || this.reconnectStates.get(tabId) !== state) {
+      if (res.ok) {
+        await this.disconnect(tabId);
+      }
+      return;
+    }
+
+    if (res.ok) {
+      this.reconnectStates.delete(tabId);
+      this.emitTermNotice(tabId, `自动重连成功（第 ${attemptNum} 次尝试），会话已恢复`, '32');
+      return;
+    }
+
+    if (res.code === 'AUTH_REQUIRED' || res.code === 'HOST_KEY_MISMATCH') {
+      this.reconnectStates.delete(tabId);
+      const stopMsg = res.error || '需要人工确认认证或主机指纹';
+      this.emitTermNotice(tabId, `自动重连已停止: ${stopMsg}`, '31');
+      this.callbacks.onStatus({
+        tabId,
+        status: 'error',
+        message: stopMsg,
+        hostKeyMismatch: res.hostKeyMismatch,
+      });
+      return;
+    }
+
+    state.lastReason = res.error || '网络不可达';
+    this.scheduleNextAttempt(tabId, state, state.lastReason);
   }
 
   private emitTermNotice(tabId: string, text: string, colorCode = '90'): void {
@@ -101,7 +367,7 @@ export class SshManager {
     return Boolean(conn && conn.client && conn.status === 'connected');
   }
 
-  private closeChain(clients: Client[]): void {
+  private closeChain(clients: Client[], proxySocket?: net.Socket | null): void {
     for (let i = clients.length - 1; i >= 0; i--) {
       try {
         clients[i].end();
@@ -109,29 +375,62 @@ export class SshManager {
         // ignore
       }
     }
+    if (proxySocket) {
+      try {
+        proxySocket.destroy();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private resolveHopInputs(req: ConnectRequest): JumpHostInput[] {
+    const saved = req.sessionId ? this.sessionStore.getSession(req.sessionId) : null;
+    const jumpsEnabled =
+      req.jumpHostsEnabled !== undefined
+        ? req.jumpHostsEnabled
+        : saved?.jumpHostsEnabled ?? true;
+    if (!jumpsEnabled) {
+      return [];
+    }
     if (req.jumpHosts !== undefined) {
       return req.jumpHosts;
     }
-    if (req.sessionId) {
-      const sess = this.sessionStore.getSession(req.sessionId);
-      if (sess && sess.jumpHosts.length > 0) {
-        return sess.jumpHosts.map((j) => ({
-          id: j.id,
-          sessionId: j.sessionId,
-          label: j.label,
-          host: j.host,
-          port: j.port,
-          username: j.username,
-          authType: j.authType,
-          saveSecret: j.saveSecret,
-          privateKeyPath: j.privateKeyPath,
-        }));
-      }
+    if (saved && saved.jumpHosts.length > 0) {
+      return saved.jumpHosts.map((j) => ({
+        id: j.id,
+        sessionId: j.sessionId,
+        label: j.label,
+        host: j.host,
+        port: j.port,
+        username: j.username,
+        authType: j.authType,
+        saveSecret: j.saveSecret,
+        privateKeyPath: j.privateKeyPath,
+      }));
     }
     return [];
+  }
+
+  private resolveEffectiveProxy(req: ConnectRequest): ProxyConfig | null {
+    const saved = req.sessionId ? this.sessionStore.getSession(req.sessionId) : null;
+    const mode = req.proxyMode ?? saved?.proxyMode ?? 'global';
+    if (mode === 'direct') return null;
+
+    if (mode === 'custom') {
+      const custom =
+        req.proxy ?? (req.sessionId ? this.sessionStore.getSessionProxyWithSecret(req.sessionId) : undefined);
+      if (custom && custom.type !== 'none' && custom.host.trim() && custom.port > 0) {
+        return custom;
+      }
+      return null;
+    }
+
+    const globalProxy = this.sessionStore.getSettings().globalProxy;
+    if (globalProxy && globalProxy.type !== 'none' && globalProxy.host.trim() && globalProxy.port > 0) {
+      return globalProxy;
+    }
+    return null;
   }
 
   private async prepareHops(req: ConnectRequest): Promise<{ ok: true; hops: ResolvedHop[] } | { ok: false; result: ConnectResult }> {
@@ -228,8 +527,9 @@ export class SshManager {
       };
     }
 
+    const resolvedKeyPath = expandHomePath(hop.privateKeyPath);
     try {
-      hop.privateKeyBuffer = await fs.readFile(hop.privateKeyPath);
+      hop.privateKeyBuffer = await fs.readFile(resolvedKeyPath);
     } catch (err) {
       return {
         ok: false,
@@ -254,6 +554,29 @@ export class SshManager {
     }
 
     return { ok: true };
+  }
+
+  private enableLowLatencySocket(client: Client, sock?: Duplex): void {
+    try {
+      const rawClient = client as unknown as {
+        setNoDelay?: (noDelay: boolean) => void;
+        _sock?: net.Socket;
+      };
+      rawClient.setNoDelay?.(true);
+      if (rawClient._sock) {
+        if (typeof rawClient._sock.setNoDelay === 'function') {
+          rawClient._sock.setNoDelay(true);
+        }
+        if (typeof rawClient._sock.setKeepAlive === 'function') {
+          rawClient._sock.setKeepAlive(true, 15000);
+        }
+      }
+      if (sock && 'setNoDelay' in sock && typeof (sock as net.Socket).setNoDelay === 'function') {
+        (sock as net.Socket).setNoDelay(true);
+      }
+    } catch {
+      // Ignore for virtual forwarded channels that don't expose raw TCP socket options
+    }
   }
 
   private connectSingleHop(
@@ -289,6 +612,7 @@ export class SshManager {
       });
 
       client.on('ready', () => {
+        this.enableLowLatencySocket(client, sock);
         finish({ ok: true, client });
       });
 
@@ -344,7 +668,7 @@ export class SshManager {
         username: hop.username,
         readyTimeout: 15000,
         keepaliveInterval,
-        keepaliveCountMax: 3,
+        keepaliveCountMax: 2,
         tryKeyboard: hop.authType === 'password',
         hostVerifier: (key: Buffer) => {
           const fp = `SHA256:${crypto.createHash('sha256').update(key).digest('base64')}`;
@@ -374,6 +698,7 @@ export class SshManager {
 
       try {
         client.connect(config);
+        this.enableLowLatencySocket(client, sock);
       } catch (syncErr) {
         const msg = syncErr instanceof Error ? syncErr.message : String(syncErr);
         const lower = msg.toLowerCase();
@@ -412,9 +737,83 @@ export class SshManager {
     });
   }
 
-  async connect(req: ConnectRequest): Promise<ConnectResult> {
-    await this.disconnect(req.tabId);
+  async testConnection(req: ConnectRequest): Promise<TestConnectionResult> {
+    const startedAt = Date.now();
+    const prepared = await this.prepareHops(req);
+    if (!prepared.ok) {
+      return {
+        ok: false,
+        code: prepared.result.code,
+        error: prepared.result.error,
+        hostKeyMismatch: prepared.result.hostKeyMismatch,
+      };
+    }
 
+    const hops = prepared.hops;
+    const effectiveProxy = this.resolveEffectiveProxy(req);
+    const acceptedHostKeyIds = new Set(
+      (req.acceptChangedHostKeyHosts ?? []).map((h) => h.toLowerCase()),
+    );
+    const acceptAllHostKeys = Boolean(req.acceptChangedHostKey);
+    const chainClients: Client[] = [];
+    let proxySocket: net.Socket | null = null;
+    let currentSock: Duplex | undefined;
+
+    try {
+      if (effectiveProxy) {
+        proxySocket = await openProxySocket(effectiveProxy, hops[0].host, hops[0].port, 15000);
+        currentSock = proxySocket;
+      }
+      for (let i = 0; i < hops.length; i++) {
+        const hop = hops[i];
+        const outcome = await this.connectSingleHop(
+          hop,
+          0,
+          acceptedHostKeyIds,
+          acceptAllHostKeys,
+          currentSock,
+        );
+        if (!outcome.ok) {
+          return {
+            ok: false,
+            code: outcome.result.code,
+            error: outcome.result.error,
+            hostKeyMismatch: outcome.result.hostKeyMismatch,
+          };
+        }
+        chainClients.push(outcome.client);
+        if (i < hops.length - 1) {
+          const nextHop = hops[i + 1];
+          currentSock = await this.forwardTunnel(outcome.client, nextHop.host, nextHop.port);
+        }
+      }
+      return { ok: true, latencyMs: Math.max(1, Date.now() - startedAt) };
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CONNECTION_FAILED',
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      this.closeChain(chainClients);
+      try {
+        proxySocket?.destroy();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async connect(req: ConnectRequest): Promise<ConnectResult> {
+    this.clearReconnectState(req.tabId);
+    await this.disconnect(req.tabId);
+    return this.connectInternal(req, { isAutoReconnect: false });
+  }
+
+  private async connectInternal(
+    req: ConnectRequest,
+    opts: { isAutoReconnect: boolean; reconnectAttempt?: number; reconnectMaxAttempts?: number },
+  ): Promise<ConnectResult> {
     const prepared = await this.prepareHops(req);
     if (!prepared.ok) {
       return prepared.result;
@@ -422,18 +821,30 @@ export class SshManager {
 
     const hops = prepared.hops;
     const jumpCount = hops.length - 1;
+    const effectiveProxy = this.resolveEffectiveProxy(req);
     const keepaliveInterval = req.keepaliveInterval ?? 15000;
     const acceptedHostKeyIds = new Set((req.acceptChangedHostKeyHosts ?? []).map((h) => h.toLowerCase()));
     const acceptAllHostKeys = Boolean(req.acceptChangedHostKey);
+    const connectingStatus: ConnectionStatus = opts.isAutoReconnect ? 'reconnecting' : 'connecting';
+    const reconnectMeta = opts.isAutoReconnect
+      ? {
+          reconnectAttempt: opts.reconnectAttempt,
+          reconnectMaxAttempts: opts.reconnectMaxAttempts,
+        }
+      : undefined;
 
     const entry: ActiveConnection = {
       tabId: req.tabId,
+      lastReq: { ...req },
+      proxySocket: null,
       chainClients: [],
       client: null,
       shell: null,
       sftp: null,
       sftpPromise: null,
-      status: 'connecting',
+      status: connectingStatus,
+      wasConnected: false,
+      shellExitedNormally: false,
       closedByUser: false,
     };
     this.connections.set(req.tabId, entry);
@@ -441,6 +852,32 @@ export class SshManager {
     const isStale = () => entry.closedByUser || this.connections.get(req.tabId) !== entry;
 
     let currentSock: Duplex | undefined;
+
+    if (effectiveProxy) {
+      const proxyLabel = `${effectiveProxy.type.toUpperCase()} ${effectiveProxy.host}:${effectiveProxy.port}`;
+      const proxyMsg = `正在通过本地代理 (${proxyLabel}) 连接 ${hops[0].host}:${hops[0].port}...`;
+      this.emitStatus(req.tabId, connectingStatus, proxyMsg, undefined, reconnectMeta);
+      if (!opts.isAutoReconnect) {
+        this.emitTermNotice(req.tabId, proxyMsg);
+      }
+      try {
+        const psock = await openProxySocket(effectiveProxy, hops[0].host, hops[0].port, 15000);
+        if (isStale()) {
+          psock.destroy();
+          return { ok: false, code: 'CONNECTION_FAILED', error: 'Connection cancelled' };
+        }
+        entry.proxySocket = psock;
+        currentSock = psock;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.connections.delete(req.tabId);
+        if (!opts.isAutoReconnect) {
+          this.emitStatus(req.tabId, 'error', msg);
+          this.emitTermNotice(req.tabId, `本地代理连接失败: ${msg}`, '31');
+        }
+        return { ok: false, code: 'CONNECTION_FAILED', error: msg };
+      }
+    }
 
     for (let i = 0; i < hops.length; i++) {
       const hop = hops[i];
@@ -450,8 +887,8 @@ export class SshManager {
           ? `正在经由跳板机连接 ${hop.username}@${hop.host}:${hop.port}...`
           : `正在连接 ${hop.username}@${hop.host}:${hop.port}...`;
 
-      this.emitStatus(req.tabId, 'connecting', statusMsg);
-      if (jumpCount > 0) {
+      this.emitStatus(req.tabId, connectingStatus, statusMsg, undefined, reconnectMeta);
+      if (jumpCount > 0 && !opts.isAutoReconnect) {
         this.emitTermNotice(req.tabId, statusMsg);
       }
 
@@ -465,14 +902,14 @@ export class SshManager {
 
       if (isStale()) {
         if (outcome.ok) outcome.client.end();
-        this.closeChain(entry.chainClients);
+        this.closeChain(entry.chainClients, entry.proxySocket);
         return { ok: false, code: 'CONNECTION_FAILED', error: 'Connection cancelled' };
       }
 
       if (!outcome.ok) {
-        this.closeChain(entry.chainClients);
+        this.closeChain(entry.chainClients, entry.proxySocket);
         this.connections.delete(req.tabId);
-        if (outcome.result.code !== 'AUTH_REQUIRED') {
+        if (!opts.isAutoReconnect && outcome.result.code !== 'AUTH_REQUIRED') {
           this.emitStatus(
             req.tabId,
             'error',
@@ -490,28 +927,22 @@ export class SshManager {
       // Attach post-handshake safety handlers to every hop client
       hopClient.on('error', (err) => {
         if (this.connections.get(req.tabId) === entry && !entry.closedByUser) {
-          this.emitStatus(req.tabId, 'error', `${hop.label} 连接异常: ${err.message}`);
-          this.closeChain(entry.chainClients);
-          this.connections.delete(req.tabId);
+          this.handleUnexpectedDrop(entry, `${hop.label} 连接异常: ${err.message}`, true);
         }
       });
 
       hopClient.on('close', () => {
         if (this.connections.get(req.tabId) === entry && !entry.closedByUser) {
           if (entry.status === 'connected') {
-            this.emitStatus(
-              req.tabId,
-              'disconnected',
-              hop.isJumpHost ? `${hop.label} 隧道已断开` : '服务器连接已关闭',
+            this.handleUnexpectedDrop(
+              entry,
+              hop.isJumpHost ? `${hop.label} 隧道已断开` : '服务器连接已中断',
+              false,
             );
-            this.emitTermNotice(
-              req.tabId,
-              hop.isJumpHost ? `${hop.label} 隧道已断开` : '连接已断开',
-              '33',
-            );
+          } else {
+            this.closeChain(entry.chainClients, entry.proxySocket);
+            this.connections.delete(req.tabId);
           }
-          this.closeChain(entry.chainClients);
-          this.connections.delete(req.tabId);
         }
       });
 
@@ -522,15 +953,17 @@ export class SshManager {
           currentSock = await this.forwardTunnel(hopClient, nextHop.host, nextHop.port);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          this.closeChain(entry.chainClients);
+          this.closeChain(entry.chainClients, entry.proxySocket);
           this.connections.delete(req.tabId);
-          this.emitStatus(req.tabId, 'error', msg);
-          this.emitTermNotice(req.tabId, `隧道转发失败: ${msg}`, '31');
+          if (!opts.isAutoReconnect) {
+            this.emitStatus(req.tabId, 'error', msg);
+            this.emitTermNotice(req.tabId, `隧道转发失败: ${msg}`, '31');
+          }
           return { ok: false, code: 'CONNECTION_FAILED', error: msg };
         }
         if (isStale()) {
           currentSock.destroy();
-          this.closeChain(entry.chainClients);
+          this.closeChain(entry.chainClients, entry.proxySocket);
           return { ok: false, code: 'CONNECTION_FAILED', error: 'Connection cancelled' };
         }
       }
@@ -551,15 +984,17 @@ export class SshManager {
           } catch {
             // ignore
           }
-          this.closeChain(entry.chainClients);
+          this.closeChain(entry.chainClients, entry.proxySocket);
           resolve({ ok: false, code: 'CONNECTION_FAILED', error: 'Connection cancelled' });
           return;
         }
 
         if (err || !stream) {
           const msg = `无法打开远端终端 Shell: ${err?.message ?? 'unknown error'}`;
-          this.emitStatus(req.tabId, 'error', msg);
-          this.closeChain(entry.chainClients);
+          if (!opts.isAutoReconnect) {
+            this.emitStatus(req.tabId, 'error', msg);
+          }
+          this.closeChain(entry.chainClients, entry.proxySocket);
           this.connections.delete(req.tabId);
           resolve({ ok: false, code: 'CONNECTION_FAILED', error: msg });
           return;
@@ -567,38 +1002,59 @@ export class SshManager {
 
         entry.shell = stream;
         entry.status = 'connected';
+        entry.wasConnected = true;
         if (req.sessionId) {
           this.sessionStore.touchLastConnected(req.sessionId);
         }
-        if (jumpCount > 0) {
-          const route = hops.map((h) => `${h.host}:${h.port}`).join(' → ');
-          this.emitTermNotice(req.tabId, `已建立跳板链路: ${route}`, '32');
+        if ((jumpCount > 0 || effectiveProxy) && !opts.isAutoReconnect) {
+          const parts: string[] = [];
+          if (effectiveProxy) {
+            parts.push(`本地代理(${effectiveProxy.type.toUpperCase()} ${effectiveProxy.host}:${effectiveProxy.port})`);
+          }
+          for (const h of hops) {
+            parts.push(`${h.host}:${h.port}`);
+          }
+          this.emitTermNotice(req.tabId, `已建立连接链路: ${parts.join(' → ')}`, '32');
         }
         this.emitStatus(req.tabId, 'connected');
 
+        const stdoutDecoder = new StringDecoder('utf8');
+        const stderrDecoder = new StringDecoder('utf8');
+
         stream.on('data', (chunk: Buffer) => {
-          this.callbacks.onData({ tabId: req.tabId, data: chunk.toString('utf8') });
+          const text = stdoutDecoder.write(chunk);
+          if (text) {
+            this.callbacks.onData({ tabId: req.tabId, data: text });
+          }
         });
 
         stream.stderr?.on('data', (chunk: Buffer) => {
-          this.callbacks.onData({ tabId: req.tabId, data: chunk.toString('utf8') });
+          const text = stderrDecoder.write(chunk);
+          if (text) {
+            this.callbacks.onData({ tabId: req.tabId, data: text });
+          }
+        });
+
+        stream.on('exit', (_code?: number, signal?: string) => {
+          // Normal user exit (e.g. `exit` / Ctrl+D) has no terminating signal
+          if (!signal) {
+            entry.shellExitedNormally = true;
+          }
         });
 
         stream.on('close', () => {
+          const tailOut = stdoutDecoder.end();
+          if (tailOut) this.callbacks.onData({ tabId: req.tabId, data: tailOut });
+          const tailErr = stderrDecoder.end();
+          if (tailErr) this.callbacks.onData({ tabId: req.tabId, data: tailErr });
           if (this.connections.get(req.tabId) === entry) {
-            entry.shell = null;
-            if (!entry.closedByUser && entry.status !== 'disconnected') {
-              this.emitStatus(req.tabId, 'disconnected', '远端 Shell 会话已退出');
-              this.emitTermNotice(req.tabId, '远端 Shell 会话已退出', '33');
-            }
-            this.closeChain(entry.chainClients);
-            this.connections.delete(req.tabId);
+            this.handleUnexpectedDrop(entry, '连接已断开', false);
           }
         });
 
         stream.on('error', (streamErr: Error) => {
           if (this.connections.get(req.tabId) === entry && !entry.closedByUser) {
-            this.emitStatus(req.tabId, 'error', streamErr.message);
+            this.handleUnexpectedDrop(entry, `终端流异常: ${streamErr.message}`, true);
           }
         });
 
@@ -618,10 +1074,18 @@ export class SshManager {
   }
 
   resize(tabId: string, cols: number, rows: number): void {
-    const conn = this.connections.get(tabId);
-    if (!conn || !conn.shell || conn.status !== 'connected') return;
     const safeCols = Math.max(10, Math.floor(cols));
     const safeRows = Math.max(4, Math.floor(rows));
+    const reconnectState = this.reconnectStates.get(tabId);
+    if (reconnectState) {
+      reconnectState.req.cols = safeCols;
+      reconnectState.req.rows = safeRows;
+    }
+    const conn = this.connections.get(tabId);
+    if (!conn) return;
+    conn.lastReq.cols = safeCols;
+    conn.lastReq.rows = safeRows;
+    if (!conn.shell || conn.status !== 'connected') return;
     try {
       conn.shell.setWindow(safeRows, safeCols, 0, 0);
     } catch {
@@ -716,6 +1180,7 @@ export class SshManager {
   }
 
   async disconnect(tabId: string): Promise<void> {
+    this.clearReconnectState(tabId);
     const conn = this.connections.get(tabId);
     if (!conn) return;
     conn.closedByUser = true;
@@ -731,11 +1196,14 @@ export class SshManager {
     } catch {
       // ignore
     }
-    this.closeChain(conn.chainClients);
+    this.closeChain(conn.chainClients, conn.proxySocket);
     this.callbacks.onStatus({ tabId, status: 'disconnected', message: '已断开连接' });
   }
 
   async disconnectAll(): Promise<void> {
+    for (const id of Array.from(this.reconnectStates.keys())) {
+      this.clearReconnectState(id);
+    }
     const ids = Array.from(this.connections.keys());
     await Promise.all(ids.map((id) => this.disconnect(id)));
   }

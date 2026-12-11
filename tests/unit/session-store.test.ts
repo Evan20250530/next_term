@@ -220,4 +220,71 @@ describe('SessionStore & CryptoStore', () => {
     expect(importedTarget?.jumpHosts).toHaveLength(2);
     expect(importedTarget?.jumpHosts[1].host).toBe('10.0.1.9');
   });
+
+  it('persists snippets, known host listing/removal, window bounds, and deduplicates ssh config imports', () => {
+    const dir = createTempDir();
+    const store = new SessionStore(dir);
+
+    // Starter snippets are seeded automatically
+    const initialSnippets = store.listSnippets();
+    expect(initialSnippets.length).toBeGreaterThanOrEqual(5);
+
+    const added = store.saveSnippet({
+      name: 'Restart Nginx',
+      category: 'Web',
+      command: 'sudo systemctl reload nginx',
+      autoExecute: false,
+    });
+    expect(store.listSnippets().some((s) => s.id === added.id)).toBe(true);
+    expect(store.deleteSnippet(added.id)).toBe(true);
+    expect(store.listSnippets().some((s) => s.id === added.id)).toBe(false);
+
+    // Known hosts list & delete
+    store.verifyOrRecordHostKey('alpha.local', 22, 'SHA256:alpha1');
+    store.verifyOrRecordHostKey('beta.local', 2222, 'SHA256:beta2');
+    expect(store.listKnownHosts()).toHaveLength(2);
+    expect(store.removeKnownHost('[alpha.local]:22')).toBe(true);
+    expect(store.listKnownHosts()).toHaveLength(1);
+
+    // Window bounds persistence
+    store.saveWindowBounds({ x: 100, y: 80, width: 1400, height: 900, maximized: false });
+    const reloaded = new SessionStore(dir);
+    expect(reloaded.getWindowBounds()).toEqual({
+      x: 100,
+      y: 80,
+      width: 1400,
+      height: 900,
+      maximized: false,
+    });
+
+    // SSH config import deduplication
+    const entries = [
+      {
+        name: 'web-01',
+        group: 'SSH Config',
+        host: '10.0.0.1',
+        port: 22,
+        username: 'ubuntu',
+        authType: 'password' as const,
+        saveSecret: false,
+      },
+    ];
+    expect(reloaded.importSshConfigEntries(entries)).toEqual({ imported: 1, skipped: 0 });
+    expect(reloaded.importSshConfigEntries(entries)).toEqual({ imported: 0, skipped: 1 });
+
+    // Clear all sessions
+    reloaded.saveSession({
+      name: 'web-02',
+      group: '',
+      host: '10.0.0.2',
+      port: 22,
+      username: 'root',
+      authType: 'password',
+      saveSecret: false,
+    });
+    expect(reloaded.listSessions()).toHaveLength(2);
+    expect(reloaded.clearAllSessions()).toBe(2);
+    expect(reloaded.listSessions()).toHaveLength(0);
+    expect(new SessionStore(dir).listSessions()).toHaveLength(0);
+  });
 });

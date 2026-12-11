@@ -9,6 +9,7 @@ import {
   Eye,
   EyeOff,
   File as FileIcon,
+  FileCode2,
   FilePlus,
   Folder,
   FolderOpen,
@@ -17,8 +18,10 @@ import {
   Home,
   Link,
   Link2,
+  Lock,
   RefreshCw,
   Search,
+  Terminal,
   Trash2,
   Upload,
   X,
@@ -27,6 +30,7 @@ import { formatBytes, formatDateTime, formatSpeed } from '../../shared/format';
 import type { SftpEntry } from '../../shared/types';
 import { useAppStore } from '../store/useAppStore';
 import { ConfirmDialog } from './ConfirmDialog';
+import { ContextMenu } from './ContextMenu';
 
 function posixParent(p: string): string {
   const cleaned = p.replace(/\/+$/, '');
@@ -40,13 +44,168 @@ function posixJoin(dir: string, name: string): string {
   return `${base}/${name.replace(/^\/+/, '')}`;
 }
 
+function shellEscapePosix(p: string): string {
+  return `'${p.replace(/'/g, "'\\''")}'`;
+}
+
+const TEXT_EDITABLE_EXTS = new Set([
+  'txt', 'md', 'json', 'yml', 'yaml', 'toml', 'ini', 'conf', 'cfg', 'env',
+  'sh', 'bash', 'zsh', 'fish', 'py', 'rb', 'php', 'pl', 'lua',
+  'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'css', 'scss', 'less', 'html', 'xml', 'svg',
+  'sql', 'log', 'csv', 'tsv', 'properties', 'service', 'timer', 'socket', 'nginx',
+  'dockerfile', 'makefile', 'gitignore', 'dockerignore', 'editorconfig',
+  'c', 'h', 'cpp', 'hpp', 'go', 'rs', 'java', 'kt', 'swift',
+]);
+
+function isLikelyTextFile(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (
+    lower === 'dockerfile' ||
+    lower === 'makefile' ||
+    lower === 'readme' ||
+    lower === 'license' ||
+    lower.startsWith('.env') ||
+    lower === '.bashrc' ||
+    lower === '.zshrc' ||
+    lower === '.profile' ||
+    lower === '.gitignore'
+  ) {
+    return true;
+  }
+  const dot = lower.lastIndexOf('.');
+  if (dot <= 0) return false;
+  return TEXT_EDITABLE_EXTS.has(lower.slice(dot + 1));
+}
+
 interface ContextState {
   x: number;
   y: number;
-  entry: SftpEntry;
+  entry?: SftpEntry;
 }
 
 type SortField = 'name' | 'size' | 'mtime';
+
+interface ChmodModalProps {
+  entry: SftpEntry | null;
+  onCancel: () => void;
+  onApply: (mode: number) => void;
+}
+
+const ChmodModal: React.FC<ChmodModalProps> = ({ entry, onCancel, onApply }) => {
+  const [bits, setBits] = useState(0o644);
+  const [octalText, setOctalText] = useState('644');
+
+  useEffect(() => {
+    if (!entry) return;
+    const init = entry.mode & 0o777;
+    setBits(init);
+    setOctalText(init.toString(8).padStart(3, '0'));
+  }, [entry]);
+
+  useEffect(() => {
+    if (!entry) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCancel();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [entry, onCancel]);
+
+  if (!entry) return null;
+
+  const toggleBit = (mask: number) => {
+    const next = bits ^ mask;
+    setBits(next);
+    setOctalText(next.toString(8).padStart(3, '0'));
+  };
+
+  const handleOctalChange = (val: string) => {
+    setOctalText(val);
+    if (/^[0-7]{3,4}$/.test(val.trim())) {
+      setBits(parseInt(val.trim(), 8) & 0o777);
+    }
+  };
+
+  const groups = [
+    { label: '所有者 (Owner)', shift: 6 },
+    { label: '用户组 (Group)', shift: 3 },
+    { label: '其他人 (Other)', shift: 0 },
+  ];
+
+  return (
+    <div className="modal-backdrop" onMouseDown={onCancel}>
+      <form
+        className="modal modal-sm"
+        onMouseDown={(e) => e.stopPropagation()}
+        onSubmit={(e) => {
+          e.preventDefault();
+          onApply(bits);
+        }}
+      >
+        <div className="modal-header">
+          <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Lock size={14} color="#60a5fa" />
+            修改权限 (chmod)
+          </span>
+          <button type="button" className="icon-btn" onClick={onCancel}>
+            <X size={15} />
+          </button>
+        </div>
+        <div className="modal-body">
+          <div style={{ fontSize: 12, color: 'var(--text-2)', fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>
+            {entry.path}
+          </div>
+
+          <div className="chmod-grid">
+            <div className="chmod-head">对象</div>
+            <div className="chmod-head">读 (r)</div>
+            <div className="chmod-head">写 (w)</div>
+            <div className="chmod-head">执行 (x)</div>
+            {groups.map((g) => (
+              <React.Fragment key={g.label}>
+                <div className="chmod-label">{g.label}</div>
+                {[4, 2, 1].map((bit) => {
+                  const mask = bit << g.shift;
+                  return (
+                    <label key={mask} className="chmod-cell">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(bits & mask)}
+                        onChange={() => toggleBit(mask)}
+                      />
+                    </label>
+                  );
+                })}
+              </React.Fragment>
+            ))}
+          </div>
+
+          <div className="field">
+            <label>八进制权限值（如 755 / 644 / 600）</label>
+            <input
+              className="input input-mono"
+              value={octalText}
+              onChange={(e) => handleOctalChange(e.target.value)}
+              maxLength={4}
+            />
+          </div>
+        </div>
+        <div className="modal-footer">
+          <button type="button" className="btn" onClick={onCancel}>
+            取消
+          </button>
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={!/^[0-7]{3,4}$/.test(octalText.trim())}
+          >
+            应用权限 ({octalText})
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+};
 
 export const SftpPanel: React.FC = () => {
   const activeTabId = useAppStore((s) => s.activeTabId);
@@ -58,6 +217,7 @@ export const SftpPanel: React.FC = () => {
   const sftpNavigate = useAppStore((s) => s.sftpNavigate);
   const sftpRefresh = useAppStore((s) => s.sftpRefresh);
   const clearCompletedTransfers = useAppStore((s) => s.clearCompletedTransfers);
+  const openRemoteEditor = useAppStore((s) => s.openRemoteEditor);
   const addToast = useAppStore((s) => s.addToast);
 
   const activeTab = tabs.find((t) => t.id === activeTabId);
@@ -70,6 +230,7 @@ export const SftpPanel: React.FC = () => {
   const [sortField, setSortField] = useState<SortField>('name');
   const [sortAsc, setSortAsc] = useState(true);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const [lastSelectedIdx, setLastSelectedIdx] = useState<number | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const dragDepthRef = useRef(0);
 
@@ -77,6 +238,7 @@ export const SftpPanel: React.FC = () => {
   const [mkdirOpen, setMkdirOpen] = useState(false);
   const [newFileOpen, setNewFileOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<SftpEntry | null>(null);
+  const [chmodTarget, setChmodTarget] = useState<SftpEntry | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<SftpEntry | null>(null);
 
   // Auto-init SFTP when switching to a connected tab
@@ -91,21 +253,10 @@ export const SftpPanel: React.FC = () => {
     if (sftpState?.cwd) {
       setPathInput(sftpState.cwd);
       setSelectedPaths([]);
+      setLastSelectedIdx(null);
       setEditingPath(false);
     }
   }, [sftpState?.cwd, activeTab?.id]);
-
-  // Close context menu on outside click
-  useEffect(() => {
-    if (!contextMenu) return;
-    const close = () => setContextMenu(null);
-    window.addEventListener('click', close);
-    window.addEventListener('blur', close);
-    return () => {
-      window.removeEventListener('click', close);
-      window.removeEventListener('blur', close);
-    };
-  }, [contextMenu]);
 
   const visibleEntries = useMemo(() => {
     const list = sftpState?.entries ?? [];
@@ -118,7 +269,6 @@ export const SftpPanel: React.FC = () => {
 
     const dir = sortAsc ? 1 : -1;
     return filtered.slice().sort((a, b) => {
-      // Directories always stay grouped on top
       const aDir = a.type === 'directory' ? 0 : 1;
       const bDir = b.type === 'directory' ? 0 : 1;
       if (aDir !== bDir) return aDir - bDir;
@@ -146,7 +296,7 @@ export const SftpPanel: React.FC = () => {
           <Folder size={30} opacity={0.4} />
           <div>{activeTab ? '当前标签尚未建立 SSH 连接' : '请先连接一个 SSH 会话'}</div>
           <div style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
-            连接成功后，这里会自动挂载该服务器的 SFTP 文件浏览器，支持拖拽上传、批量下载与跟随终端目录
+            连接成功后，这里会自动挂载该服务器的 SFTP 文件浏览器，支持拖拽上传、在线编辑、权限修改、批量下载与跟随终端目录
           </div>
         </div>
       </div>
@@ -175,6 +325,10 @@ export const SftpPanel: React.FC = () => {
         await sftpNavigate(activeTab.id, entry.path);
         return;
       }
+    }
+    if (entry.size <= 2 * 1024 * 1024 && isLikelyTextFile(entry.name)) {
+      openRemoteEditor(activeTab.id, entry.path, entry.name);
+      return;
     }
     await handleDownloadEntry(entry);
   };
@@ -225,6 +379,11 @@ export const SftpPanel: React.FC = () => {
     if (!res.ok) addToast('error', `上传文件夹失败: ${res.error}`);
   };
 
+  const cdInTerminal = (dirPath: string) => {
+    window.nextTerm.sshWrite(activeTab.id, `cd ${shellEscapePosix(dirPath)}\r`);
+    addToast('info', `已在终端切换目录到 ${dirPath}`);
+  };
+
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     dragDepthRef.current = 0;
@@ -244,7 +403,15 @@ export const SftpPanel: React.FC = () => {
     }
   };
 
-  const handleRowClick = (e: React.MouseEvent, entry: SftpEntry) => {
+  const handleRowClick = (e: React.MouseEvent, entry: SftpEntry, index: number) => {
+    if (e.shiftKey && lastSelectedIdx !== null) {
+      const start = Math.min(lastSelectedIdx, index);
+      const end = Math.max(lastSelectedIdx, index);
+      const range = visibleEntries.slice(start, end + 1).map((item) => item.path);
+      setSelectedPaths(range);
+      return;
+    }
+    setLastSelectedIdx(index);
     if (e.ctrlKey || e.metaKey) {
       setSelectedPaths((prev) =>
         prev.includes(entry.path) ? prev.filter((p) => p !== entry.path) : [...prev, entry.path],
@@ -254,13 +421,28 @@ export const SftpPanel: React.FC = () => {
     }
   };
 
+  const handleListKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'Backspace' && cwd !== '/') {
+      e.preventDefault();
+      void sftpNavigate(activeTab.id, posixParent(cwd));
+    } else if (e.key === 'F2' && selectedPaths.length === 1) {
+      e.preventDefault();
+      const target = visibleEntries.find((item) => item.path === selectedPaths[0]);
+      if (target) setRenameTarget(target);
+    } else if (e.key === 'Delete' && selectedPaths.length === 1) {
+      e.preventDefault();
+      const target = visibleEntries.find((item) => item.path === selectedPaths[0]);
+      if (target) setDeleteTarget(target);
+    }
+  };
+
   return (
     <div className="panel-body">
       {/* Action Bar */}
       <div className="sftp-header-bar">
         <button
           className="icon-btn"
-          title="返回上级目录"
+          title="返回上级目录 (Backspace)"
           onClick={() => void sftpNavigate(activeTab.id, posixParent(cwd))}
           disabled={cwd === '/'}
         >
@@ -279,6 +461,13 @@ export const SftpPanel: React.FC = () => {
           onClick={() => void sftpRefresh(activeTab.id)}
         >
           <RefreshCw size={13} className={sftpState?.loading ? 'spin' : ''} />
+        </button>
+        <button
+          className="icon-btn"
+          title="在终端中 cd 进入当前 SFTP 目录"
+          onClick={() => cdInTerminal(cwd)}
+        >
+          <Terminal size={13} />
         </button>
 
         <div style={{ width: 1, height: 16, background: 'var(--border)', margin: '0 1px' }} />
@@ -445,6 +634,14 @@ export const SftpPanel: React.FC = () => {
       {/* File List + Drag & Drop Upload Zone */}
       <div
         className={`sftp-list-wrap ${dragOver ? 'drag-over' : ''}`}
+        tabIndex={0}
+        onKeyDown={handleListKeyDown}
+        onContextMenu={(e) => {
+          if (e.target === e.currentTarget) {
+            e.preventDefault();
+            setContextMenu({ x: e.clientX, y: e.clientY });
+          }
+        }}
         onDragEnter={(e) => {
           e.preventDefault();
           dragDepthRef.current += 1;
@@ -479,26 +676,31 @@ export const SftpPanel: React.FC = () => {
             <div style={{ fontSize: 11 }}>可直接将本地文件或文件夹拖拽到此处上传</div>
           </div>
         ) : (
-          visibleEntries.map((entry) => {
+          visibleEntries.map((entry, idx) => {
             const isSelected = selectedPaths.includes(entry.path);
             return (
               <div
                 key={entry.path}
                 className={`sftp-row ${isSelected ? 'selected' : ''}`}
-                onClick={(e) => handleRowClick(e, entry)}
+                onClick={(e) => handleRowClick(e, entry, idx)}
                 onDoubleClick={() => void handleOpenEntry(entry)}
                 onContextMenu={(e) => {
                   e.preventDefault();
-                  setSelectedPaths([entry.path]);
+                  e.stopPropagation();
+                  if (!selectedPaths.includes(entry.path)) {
+                    setSelectedPaths([entry.path]);
+                  }
                   setContextMenu({ x: e.clientX, y: e.clientY, entry });
                 }}
-                title={`${entry.path}\n权限: ${entry.permissions}\n修改: ${formatDateTime(entry.modifyTime)}`}
+                title={`${entry.path}\n权限: ${entry.permissions}\n修改: ${formatDateTime(entry.modifyTime)}${entry.type === 'file' && isLikelyTextFile(entry.name) ? '\n双击在线编辑' : ''}`}
               >
                 <span className="sftp-row-icon">
                   {entry.type === 'directory' ? (
                     <Folder size={14} color="#60a5fa" />
                   ) : entry.type === 'symlink' ? (
                     <Link2 size={14} color="#c084fc" />
+                  ) : isLikelyTextFile(entry.name) ? (
+                    <FileCode2 size={14} color="#38bdf8" />
                   ) : (
                     <FileIcon size={14} color="#94a3b8" />
                   )}
@@ -511,6 +713,18 @@ export const SftpPanel: React.FC = () => {
                   </div>
                 </div>
                 <div className="sftp-row-actions">
+                  {entry.type !== 'directory' && (
+                    <button
+                      className="icon-btn"
+                      title="在线查看 / 编辑"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openRemoteEditor(activeTab.id, entry.path, entry.name);
+                      }}
+                    >
+                      <FileCode2 size={12} />
+                    </button>
+                  )}
                   <button
                     className="icon-btn"
                     title="下载"
@@ -625,62 +839,168 @@ export const SftpPanel: React.FC = () => {
         </div>
       )}
 
-      {/* Context Menu */}
+      {/* Context Menu (Viewport Clamped) */}
       {contextMenu && (
-        <div
-          className="context-menu"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <button
-            className="context-menu-item"
-            onClick={() => {
-              const target = contextMenu.entry;
-              setContextMenu(null);
-              void handleDownloadEntry(target);
-            }}
-          >
-            <Download size={13} />
-            下载到本地
-          </button>
-          <button
-            className="context-menu-item"
-            onClick={() => {
-              const target = contextMenu.entry;
-              setContextMenu(null);
-              void navigator.clipboard.writeText(target.path);
-              addToast('info', '已复制远端路径');
-            }}
-          >
-            复制完整路径
-          </button>
-          <button
-            className="context-menu-item"
-            onClick={() => {
-              const target = contextMenu.entry;
-              setContextMenu(null);
-              setRenameTarget(target);
-            }}
-          >
-            <Edit3 size={13} />
-            重命名
-          </button>
-          <div className="context-menu-sep" />
-          <button
-            className="context-menu-item danger"
-            onClick={() => {
-              const target = contextMenu.entry;
-              setContextMenu(null);
-              setDeleteTarget(target);
-            }}
-          >
-            <Trash2 size={13} />
-            删除
-          </button>
-        </div>
+        <ContextMenu x={contextMenu.x} y={contextMenu.y} onClose={() => setContextMenu(null)}>
+          {contextMenu.entry ? (
+            <>
+              {contextMenu.entry.type !== 'directory' ? (
+                <button
+                  className="context-menu-item"
+                  onClick={() => {
+                    const target = contextMenu.entry!;
+                    setContextMenu(null);
+                    openRemoteEditor(activeTab.id, target.path, target.name);
+                  }}
+                >
+                  <FileCode2 size={13} />
+                  在线查看 / 编辑
+                </button>
+              ) : (
+                <button
+                  className="context-menu-item"
+                  onClick={() => {
+                    const target = contextMenu.entry!;
+                    setContextMenu(null);
+                    cdInTerminal(target.path);
+                  }}
+                >
+                  <Terminal size={13} />
+                  在终端中 cd 进入
+                </button>
+              )}
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  const target = contextMenu.entry!;
+                  setContextMenu(null);
+                  void handleDownloadEntry(target);
+                }}
+              >
+                <Download size={13} />
+                下载到本地
+              </button>
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  const target = contextMenu.entry!;
+                  setContextMenu(null);
+                  void navigator.clipboard.writeText(target.path);
+                  addToast('info', '已复制远端路径');
+                }}
+              >
+                复制完整路径
+              </button>
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  const target = contextMenu.entry!;
+                  setContextMenu(null);
+                  setRenameTarget(target);
+                }}
+              >
+                <Edit3 size={13} />
+                重命名 (F2)
+              </button>
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  const target = contextMenu.entry!;
+                  setContextMenu(null);
+                  setChmodTarget(target);
+                }}
+              >
+                <Lock size={13} />
+                修改权限 (chmod)
+              </button>
+              <div className="context-menu-sep" />
+              <button
+                className="context-menu-item danger"
+                onClick={() => {
+                  const target = contextMenu.entry!;
+                  setContextMenu(null);
+                  setDeleteTarget(target);
+                }}
+              >
+                <Trash2 size={13} />
+                删除 (Delete)
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  void handleUploadFilesClick();
+                }}
+              >
+                <Upload size={13} />
+                上传文件到此处
+              </button>
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  setMkdirOpen(true);
+                }}
+              >
+                <FolderPlus size={13} />
+                新建文件夹
+              </button>
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  setNewFileOpen(true);
+                }}
+              >
+                <FilePlus size={13} />
+                新建空文件
+              </button>
+              <div className="context-menu-sep" />
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  cdInTerminal(cwd);
+                }}
+              >
+                <Terminal size={13} />
+                在终端中 cd 到当前目录
+              </button>
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  void sftpRefresh(activeTab.id);
+                }}
+              >
+                <RefreshCw size={13} />
+                刷新目录
+              </button>
+            </>
+          )}
+        </ContextMenu>
       )}
 
       {/* Modals */}
+      <ChmodModal
+        entry={chmodTarget}
+        onCancel={() => setChmodTarget(null)}
+        onApply={async (mode) => {
+          const target = chmodTarget;
+          setChmodTarget(null);
+          if (!target) return;
+          const res = await window.nextTerm.sftpChmod(activeTab.id, target.path, mode);
+          if (!res.ok) addToast('error', `修改权限失败: ${res.error}`);
+          else {
+            addToast('success', `已将 ${target.name} 权限更新为 ${mode.toString(8).padStart(3, '0')}`);
+            await sftpRefresh(activeTab.id);
+          }
+        }}
+      />
+
       <ConfirmDialog
         open={mkdirOpen}
         title="新建远端文件夹"

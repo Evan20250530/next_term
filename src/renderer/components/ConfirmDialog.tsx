@@ -32,6 +32,15 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
     if (open) setVal(initialInput);
   }, [open, initialInput]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCancel();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onCancel]);
+
   if (!open) return null;
 
   const submit = (e: React.FormEvent) => {
@@ -69,7 +78,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
           )}
         </div>
         <div className="modal-footer">
-          <button type="button" className="btn" onClick={onCancel}>
+          <button type="button" className="btn" autoFocus={!inputLabel} onClick={onCancel}>
             取消
           </button>
           <button

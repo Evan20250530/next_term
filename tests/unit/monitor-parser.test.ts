@@ -37,6 +37,10 @@ prod-web-01
 Linux 6.8.0-71-generic
 ---
 8
+===PROCS===
+  PID COMMAND         %CPU %MEM
+ 2048 postgres        18.5  6.4
+ 1122 nginx            3.2  1.1
 `;
 
 const SAMPLE_2 = `
@@ -68,6 +72,10 @@ prod-web-01
 Linux 6.8.0-71-generic
 ---
 8
+===PROCS===
+  PID COMMAND         %CPU %MEM
+ 2048 postgres        18.5  6.4
+ 1122 nginx            3.2  1.1
 `;
 
 describe('monitor-parser', () => {
@@ -97,6 +105,10 @@ describe('monitor-parser', () => {
 
     // Loopback 'lo' excluded
     expect(metrics.netInterfaces.map((n) => n.name).sort()).toEqual(['ens33', 'eth0']);
+    expect(metrics.topProcesses).toEqual([
+      { pid: 2048, command: 'postgres', cpuPercent: 18.5, memPercent: 6.4 },
+      { pid: 1122, command: 'nginx', cpuPercent: 3.2, memPercent: 1.1 },
+    ]);
     expect(snapshot.cpu).toBeDefined();
   });
 

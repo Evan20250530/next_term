@@ -72,10 +72,12 @@ export class MonitorService {
 
     loop.inFlight = true;
     try {
+      const startedAt = Date.now();
       const raw = await this.sshManager.exec(loop.tabId, MONITOR_COLLECT_COMMAND, 7000);
       if (loop.stopped) return;
       const now = Date.now();
       const { metrics, snapshot } = parseMonitorOutput(loop.tabId, raw, now, loop.prevSnapshot);
+      metrics.rttMs = Math.max(1, now - startedAt);
       loop.prevSnapshot = snapshot;
       loop.sampleCount += 1;
       this.onUpdate(metrics);
